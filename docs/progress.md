@@ -216,9 +216,20 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       minimal-movement, 3-node cluster → 8 vshard groups rf=2 elect +
       replicate independently, non-replicas hold nothing. ADR-009.
       Rebalancing edits land in P9-W7.
-- [ ] **P9-W4 Replicated write path** (§4.1–4.2): write → shard leader →
-      raft log → majority → apply into Engine txn; commit-index ↔
-      WAL/txn-seq coordination; idempotent apply; majority-ack semantics
+- [x] **P9-W4 Replicated write path** (§4.1–4.2): `SmCommand::DocPut`/
+      `DocDelete` (doc = doc_to_json bytes — dictionary-agnostic so all
+      replicas re-encode identically); `KvsMachine::open_shard` binds a
+      shard collection `"{coll}/v{vshard}"` (auto-created on first
+      apply); upsert/delete apply **in the same write txn that records
+      the applied log id** — a committed raft entry is durable exactly
+      when its WAL commit is (§4.2 commit-index↔WAL coordination).
+      Doc ids = `(vshard<<48) | entry_log_index` — the log index is the
+      per-shard sequence: unique, commit-ordered, self-routing
+      (`tag_doc_id`/`doc_id_vshard`); `doc_id==0` = auto-assign, nonzero
+      preserved (idempotent replay/transfer). `ShardWriter` — route
+      key→vshard→leader→`client_write` (ForwardToLeader-retry); returns
+      the tagged id. Test: 3 docs upsert+delete converge on every
+      replica of their vshard; double-delete idempotent.
 - [ ] **P9-W5 Distributed reads + coordinator** (§14): key→vshard→node
       routing; scatter-gather find/aggregate/text/vector with local
       push-down; compact candidate records; merge + global sort/top-K;

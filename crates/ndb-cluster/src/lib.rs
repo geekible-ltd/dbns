@@ -31,7 +31,7 @@ use ndb_transaction::TxnManager;
 use openraft::rt::{Instant as _, WatchReceiver};
 use openraft::Config;
 
-pub use shard::{place_vshards, shard_group, Partitioner, ShardGroups, ShardingSpec};
+pub use shard::{place_vshards, shard_group, Partitioner, ShardGroups, ShardWriter, ShardingSpec};
 
 /// Raft group name + SM key for the cluster-metadata blob.
 pub const GROUP: &str = "cluster-meta";

@@ -10,6 +10,8 @@ ndb-page = { path = "../ndb-page" }
 ndb-btree = { path = "../ndb-btree" }
 ndb-buffer = { path = "../ndb-buffer" }
 ndb-transaction = { path = "../ndb-transaction" }
+ndb-document = { path = "../ndb-document" }
+ndb-index = { path = "../ndb-index" }
 openraft = { version = "0.10.1", features = ["serde"] }
 tokio = { workspace = true, features = ["time", "net", "io-util"] }
 serde = { workspace = true, features = ["derive"] }
@@ -20,7 +22,6 @@ futures = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-ndb-index = { path = "../ndb-index" }
 ndb-wal = { path = "../ndb-wal" }
 ndb-storage = { path = "../ndb-storage" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

@@ -9,6 +9,12 @@ architectural decisions. This file is a working summary, not a replacement.
 
 ## Current state
 
+Phase 9 P9-W1–W4 complete — consensus, membership, shard model,
+replicated write path (see `docs/progress.md`, ADR-008, ADR-009):
+- `SmCommand::DocPut`/`DocDelete` apply into bound shard collections
+  `"{coll}/v{v}"` inside the applied-log-id txn; doc ids =
+  `(vshard<<48)|log_index` (self-routing, no allocator); `ShardWriter`
+  routes key→vshard→leader.
 Phase 9 P9-W1+W2+W3 complete — consensus, membership, shard model
 (see `docs/progress.md`, ADR-008, ADR-009):
 - `ndb-cluster::shard` — Partitioner (Hash/Range/Tenant), versioned

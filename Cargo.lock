@@ -1251,6 +1251,7 @@ dependencies = [
  "bincode",
  "ndb-buffer",
  "ndb-common",
+ "ndb-document",
  "ndb-index",
  "ndb-page",
  "ndb-raft",
@@ -1259,6 +1260,7 @@ dependencies = [
  "ndb-wal",
  "openraft",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
@@ -1469,6 +1471,7 @@ dependencies = [
  "ndb-btree",
  "ndb-buffer",
  "ndb-common",
+ "ndb-document",
  "ndb-index",
  "ndb-page",
  "ndb-storage",

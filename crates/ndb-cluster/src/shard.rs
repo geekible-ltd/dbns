@@ -15,11 +15,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ndb_buffer::BufferPool;
 use ndb_common::{Error, Result};
 use ndb_page::PageIo;
 use ndb_raft::{MemRouter, NdbRaft, NodeId, RaftNode};
-use ndb_transaction::TxnManager;
+use openraft::rt::WatchReceiver;
 use openraft::Config;
 use serde::{Deserialize, Serialize};
 
@@ -129,36 +128,28 @@ pub fn place_vshards(nodes: &[NodeId], count: u32, rf: u8) -> Vec<Vec<NodeId>> {
 /// The replicated write path (P9-W4) routes through [`ShardGroups::raft`].
 pub struct ShardGroups<P: PageIo + Send + Sync + 'static> {
     node_id: NodeId,
-    txns: Arc<TxnManager<P>>,
-    pool: Arc<BufferPool<P>>,
     router: Arc<MemRouter<P>>,
     config: Arc<Config>,
     groups: tokio::sync::Mutex<BTreeMap<String, RaftNode<P>>>,
 }
 
 impl<P: PageIo + Send + Sync + 'static> ShardGroups<P> {
-    pub fn new(
-        node_id: NodeId,
-        txns: Arc<TxnManager<P>>,
-        pool: Arc<BufferPool<P>>,
-        router: Arc<MemRouter<P>>,
-        config: Arc<Config>,
-    ) -> Self {
+    pub fn new(node_id: NodeId, router: Arc<MemRouter<P>>, config: Arc<Config>) -> Self {
         Self {
             node_id,
-            txns,
-            pool,
             router,
             config,
             groups: tokio::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Opens every vshard replica this node hosts for `db/collection`.
-    /// Returns the opened vshard ids. Idempotent — already-open groups
-    /// are skipped.
+    /// Opens every vshard replica this node hosts for `db/collection`,
+    /// each bound to the shard's catalog collection via `engine`
+    /// (P9-W4 — `Doc*` commands apply as document writes). Returns the
+    /// opened vshard ids. Idempotent — already-open groups are skipped.
     pub async fn open_local(
         &self,
+        engine: Arc<ndb_index::Engine<P>>,
         db: &str,
         collection: &str,
         spec: &ShardingSpec,
@@ -173,11 +164,13 @@ impl<P: PageIo + Send + Sync + 'static> ShardGroups<P> {
             if groups.contains_key(&name) {
                 continue;
             }
-            let node = RaftNode::open_mem(
+            let node = RaftNode::open_shard_mem(
                 self.node_id,
                 &name,
-                Arc::clone(&self.txns),
-                &self.pool,
+                Arc::clone(&engine),
+                db,
+                collection,
+                vshard,
                 Arc::clone(&self.router),
                 Arc::clone(&self.config),
             )
@@ -259,6 +252,136 @@ impl<P: PageIo + Send + Sync + 'static> ShardGroups<P> {
             .filter_map(|k| k.strip_prefix(&prefix).and_then(|v| v.parse::<u32>().ok()))
             .collect()
     }
+}
+/// The replicated write path for a sharded collection (spec §4.2,
+/// P9-W4): routing key → vshard → shard leader → `Doc*` command →
+/// majority commit → applied into the shard's collection in the same
+/// write txn that records the applied log id — so a committed raft
+/// entry is durable on a replica exactly when its WAL commit is.
+///
+/// `nodes` are the in-process [`ShardGroups`] registries of every node
+/// (the writer finds the shard leader among them); over the wire this
+/// role is filled by the gRPC/REST routing layer (P9-W5).
+pub struct ShardWriter<'a, P: PageIo + Send + Sync + 'static> {
+    cluster: &'a crate::Cluster<P>,
+    nodes: &'a [Arc<ShardGroups<P>>],
+}
+
+impl<'a, P: PageIo + Send + Sync + 'static> ShardWriter<'a, P> {
+    pub fn new(cluster: &'a crate::Cluster<P>, nodes: &'a [Arc<ShardGroups<P>>]) -> Self {
+        Self { cluster, nodes }
+    }
+
+    /// The shard collection's routing key for `doc` under `spec` —
+    /// `spec.key_path` field bytes (`_id` string / user key). Callers
+    /// hashing on `_id` supply that field's value; callers with an
+    /// externally assigned key pass it directly.
+    pub async fn put(
+        &self,
+        db: &str,
+        collection: &str,
+        key: &[u8],
+        doc: &ndb_document::Document,
+    ) -> Result<u64> {
+        self.put_doc(db, collection, key, doc, 0).await
+    }
+
+    /// Put with a caller-chosen `doc_id` (preserved verbatim — used by
+    /// shard transfer / restores). The id's top 16 bits SHOULD equal
+    /// the routed vshard; mismatching ids are stored but misroute later
+    /// lookups.
+    pub async fn put_with_id(
+        &self,
+        db: &str,
+        collection: &str,
+        key: &[u8],
+        doc: &ndb_document::Document,
+        doc_id: u64,
+    ) -> Result<u64> {
+        self.put_doc(db, collection, key, doc, doc_id).await
+    }
+
+    async fn put_doc(
+        &self,
+        db: &str,
+        collection: &str,
+        key: &[u8],
+        doc: &ndb_document::Document,
+        doc_id: u64,
+    ) -> Result<u64> {
+        let spec = self
+            .cluster
+            .shard_map(db, collection)?
+            .ok_or_else(|| Error::NotFound(format!("{db}/{collection} is not sharded")))?;
+        let vshard = spec.vshard_of(key);
+        let raft = self.shard_leader(db, collection, vshard).await?;
+        let resp = shard_write(
+            &raft,
+            ndb_raft::SmCommand::DocPut {
+                doc_id,
+                doc: serde_json::to_vec(&ndb_document::json::doc_to_json(doc))
+                    .map_err(|e| Error::Internal(e.to_string()))?,
+            },
+        )
+        .await?;
+        Ok(if doc_id == 0 {
+            ndb_raft::tag_doc_id(vshard, resp.last_applied)
+        } else {
+            doc_id
+        })
+    }
+
+    /// Deletes `doc_id` (tagged — self-routes to its vshard). Returns
+    /// true when a document was actually removed.
+    pub async fn delete(&self, db: &str, collection: &str, doc_id: u64) -> Result<bool> {
+        let vshard = ndb_raft::doc_id_vshard(doc_id);
+        let raft = self.shard_leader(db, collection, vshard).await?;
+        let resp = shard_write(&raft, ndb_raft::SmCommand::DocDelete { doc_id }).await?;
+        Ok(resp.previous.is_some())
+    }
+
+    /// The raft handle of the current leader for `vshard`, or `Cluster`
+    /// error while none is elected.
+    async fn shard_leader(&self, db: &str, collection: &str, vshard: u32) -> Result<NdbRaft<P>> {
+        for _ in 0..40 {
+            for sg in self.nodes {
+                if let Some(r) = sg.raft(db, collection, vshard).await {
+                    if r.metrics().borrow_watched().state == openraft::ServerState::Leader {
+                        return Ok(r);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Err(Error::Cluster(format!(
+            "no elected leader for {db}/{collection} vshard {vshard}"
+        )))
+    }
+}
+
+/// `client_write` with bounded retry through `ForwardToLeader` /
+/// election churn — what a client stub must do anyway.
+async fn shard_write<P: PageIo + Send + Sync + 'static>(
+    raft: &NdbRaft<P>,
+    cmd: ndb_raft::SmCommand,
+) -> Result<ndb_raft::SmResponse> {
+    for _ in 0..40 {
+        match raft.client_write(cmd.clone()).await {
+            Ok(resp) => return Ok(resp.data),
+            Err(openraft::error::RaftError::APIError(
+                openraft::error::ClientWriteError::ForwardToLeader(_),
+            ))
+            | Err(openraft::error::RaftError::APIError(
+                openraft::error::ClientWriteError::ChangeMembershipError(_),
+            )) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(Error::Cluster(format!("client_write: {e}"))),
+        }
+    }
+    Err(Error::Cluster(
+        "shard write: no leader after retries".into(),
+    ))
 }
 
 #[cfg(test)]

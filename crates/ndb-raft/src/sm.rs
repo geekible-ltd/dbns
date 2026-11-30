@@ -31,13 +31,20 @@ use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{OptionalSend, Snapshot, SnapshotMeta, StoredMembership};
 
+use std::collections::BTreeMap;
+
+use ndb_document::json::{doc_from_json, doc_to_json};
+use ndb_document::{Document, Schema, Value};
+use ndb_index::{Collection, Engine};
+
 use crate::store::open_tree;
-use crate::types::{from_bytes, to_bytes, NdbTypes, SmCommand, SmResponse};
+use crate::types::{from_bytes, tag_doc_id, to_bytes, NdbTypes, SmCommand, SmResponse};
 
 const KEY_APPLIED: &[u8] = b"applied";
 const KEY_SNAP_META: &[u8] = b"snapmeta";
 const KEY_SNAP_DATA: &[u8] = b"snapdata";
 const KV_PREFIX: u8 = b'k';
+const DOC_PREFIX: u8 = b'd';
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -50,10 +57,22 @@ struct AppliedState {
     membership: StoredMembershipOf<NdbTypes>,
 }
 
-/// [`RaftStateMachine`] over a journaled B+Tree — generic KV for now.
+/// Shard-collection binding (P9-W4): `Doc*` commands apply into the
+/// catalog collection `name` instead of the generic KV space.
+pub struct ShardBinding<P: PageIo> {
+    engine: Arc<Engine<P>>,
+    db: String,
+    /// Catalog collection name — `"{collection}/v{vshard}"`.
+    name: String,
+    vshard: u32,
+}
+
+/// [`RaftStateMachine`] over a journaled B+Tree — a replicated KV map,
+/// optionally bound to a shard [`Collection`] for document writes.
 pub struct KvsMachine<P: PageIo> {
     txns: Arc<TxnManager<P>>,
     tree: Arc<BTree<P>>,
+    shard: Option<ShardBinding<P>>,
 }
 
 impl<P: PageIo> Clone for KvsMachine<P> {
@@ -61,6 +80,12 @@ impl<P: PageIo> Clone for KvsMachine<P> {
         Self {
             txns: Arc::clone(&self.txns),
             tree: Arc::clone(&self.tree),
+            shard: self.shard.as_ref().map(|b| ShardBinding {
+                engine: Arc::clone(&b.engine),
+                db: b.db.clone(),
+                name: b.name.clone(),
+                vshard: b.vshard,
+            }),
         }
     }
 }
@@ -75,6 +100,31 @@ impl<P: PageIo> KvsMachine<P> {
         Ok(Self {
             tree: open_tree(&txns, pool, group, "sm")?,
             txns,
+            shard: None,
+        })
+    }
+
+    /// Opens the SM bound to shard `vshard` of `db/collection` —
+    /// `Doc*` commands become document writes in the catalog collection
+    /// `"{collection}/v{vshard}"` (created on first apply).
+    pub fn open_shard(
+        engine: Arc<Engine<P>>,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        txns: Arc<TxnManager<P>>,
+        pool: &Arc<BufferPool<P>>,
+        group: &str,
+    ) -> ndb_common::Result<Self> {
+        Ok(Self {
+            tree: open_tree(&txns, pool, group, "sm")?,
+            txns,
+            shard: Some(ShardBinding {
+                engine,
+                db: db.to_string(),
+                name: format!("{collection}/v{vshard}"),
+                vshard,
+            }),
         })
     }
 
@@ -110,6 +160,111 @@ impl<P: PageIo> KvsMachine<P> {
             }),
         }
     }
+
+    /// Opens (creating on first apply) the shard's catalog collection.
+    fn shard_collection(
+        &self,
+        txn: &mut ndb_transaction::Transaction<'_, P>,
+    ) -> Result<Collection<P>, io::Error> {
+        let b = self.shard.as_ref().expect("shard binding");
+        if let Some(c) = b.engine.collection(txn, &b.db, &b.name).map_err(io_err)? {
+            return Ok(c);
+        }
+        b.engine
+            .create_collection(txn, &b.db, &b.name, Schema::default())
+            .map_err(io_err)?;
+        b.engine
+            .collection(txn, &b.db, &b.name)
+            .map_err(io_err)?
+            .ok_or_else(|| io::Error::other("shard collection missing after create"))
+    }
+
+    /// Upserts a document: tagged id when `doc_id == 0`, explicit id
+    /// otherwise. Returns `(applied_id, previous fields json)`.
+    fn apply_doc_put(
+        &self,
+        txn: &mut ndb_transaction::Transaction<'_, P>,
+        doc_id: u64,
+        bytes: &[u8],
+        index: u64,
+    ) -> Result<(u64, Option<Vec<u8>>), io::Error> {
+        let id = if doc_id == 0 {
+            tag_doc_id(self.shard.as_ref().map_or(0, |b| b.vshard), index)
+        } else {
+            doc_id
+        };
+        match &self.shard {
+            Some(_) => {
+                let fields = fields_from_json(bytes)?;
+                let mut coll = self.shard_collection(txn)?;
+                let did = ndb_common::ids::DocumentId::from(id);
+                let prev = coll.get(txn, did).map_err(io_err)?;
+                let prev_bytes = prev.as_ref().map(fields_to_json);
+                let doc = Document::new(did, fields);
+                if prev.is_some() {
+                    coll.update(txn, did, doc).map_err(io_err)?;
+                } else {
+                    coll.insert(txn, doc).map_err(io_err)?;
+                }
+                Ok((id, prev_bytes))
+            }
+            None => {
+                // KV-space fallback — keeps `Doc*` total on unbound SMs.
+                let mut k = Vec::with_capacity(9);
+                k.push(DOC_PREFIX);
+                k.extend_from_slice(&id.to_be_bytes());
+                let prev = txn.get_in(&self.tree, &k).map_err(io_err)?;
+                txn.insert_in(&self.tree, &k, bytes).map_err(io_err)?;
+                Ok((id, prev))
+            }
+        }
+    }
+
+    fn apply_doc_delete(
+        &self,
+        txn: &mut ndb_transaction::Transaction<'_, P>,
+        doc_id: u64,
+    ) -> Result<Option<Vec<u8>>, io::Error> {
+        match &self.shard {
+            Some(_) => {
+                let mut coll = self.shard_collection(txn)?;
+                let did = ndb_common::ids::DocumentId::from(doc_id);
+                let prev = coll.get(txn, did).map_err(io_err)?;
+                if let Some(d) = &prev {
+                    let bytes = fields_to_json(d);
+                    coll.delete(txn, did).map_err(io_err)?;
+                    Ok(Some(bytes))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => {
+                let mut k = Vec::with_capacity(9);
+                k.push(DOC_PREFIX);
+                k.extend_from_slice(&doc_id.to_be_bytes());
+                let prev = txn.get_in(&self.tree, &k).map_err(io_err)?;
+                if prev.is_some() {
+                    txn.delete_in(&self.tree, &k).map_err(io_err)?;
+                }
+                Ok(prev)
+            }
+        }
+    }
+}
+
+/// `DocPut` wire form (doc_to_json bytes — `_id` ignored) → fields.
+fn fields_from_json(bytes: &[u8]) -> Result<BTreeMap<String, Value>, io::Error> {
+    let j: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(doc_from_json(&j).map_err(io_err)?.fields)
+}
+
+/// Typed field map → serde_json bytes (the `DocPut` wire form).
+fn fields_to_json(doc: &Document) -> Vec<u8> {
+    let mut j = doc_to_json(doc);
+    // `doc_to_json` flattens fields to top level; `_id` is derived.
+    j.as_object_mut().map(|o| o.remove("_id"));
+    serde_json::to_vec(&j).unwrap_or_default()
 }
 
 /// Builds snapshots of the KV map (serialized `k*` pairs + applied state).
@@ -230,6 +385,28 @@ impl<P: PageIo + Send + Sync + 'static> RaftStateMachine<NdbTypes> for KvsMachin
                         if prev.is_some() {
                             txn.delete_in(&self.tree, &k).map_err(io_err)?;
                         }
+                        pending_responses.push((
+                            responder,
+                            SmResponse {
+                                last_applied: log_id.index,
+                                applied: true,
+                                previous: prev,
+                            },
+                        ));
+                    }
+                    openraft::EntryPayload::Normal(SmCommand::DocPut { doc_id, doc }) => {
+                        let (_, prev) = self.apply_doc_put(&mut txn, doc_id, &doc, log_id.index)?;
+                        pending_responses.push((
+                            responder,
+                            SmResponse {
+                                last_applied: log_id.index,
+                                applied: true,
+                                previous: prev,
+                            },
+                        ));
+                    }
+                    openraft::EntryPayload::Normal(SmCommand::DocDelete { doc_id }) => {
+                        let prev = self.apply_doc_delete(&mut txn, doc_id)?;
                         pending_responses.push((
                             responder,
                             SmResponse {

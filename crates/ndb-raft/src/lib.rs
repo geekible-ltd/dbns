@@ -29,7 +29,9 @@ use openraft::{Config, Raft};
 pub use net::{serve_tcp, MemNetworkFactory, MemRouter, TcpNetworkFactory};
 pub use sm::KvsMachine;
 pub use store::NdbLogStore;
-pub use types::{NdbRaft, NdbTypes, Node, NodeId, SmCommand, SmResponse};
+pub use types::{
+    doc_id_vshard, tag_doc_id, NdbRaft, NdbTypes, Node, NodeId, SmCommand, SmResponse,
+};
 
 /// A raft group hosted on this node: log store + state machine + the
 /// openraft [`Raft`] handle, all rooted in one engine's TxnManager/pool.
@@ -52,6 +54,43 @@ impl<P: PageIo + Send + Sync + 'static> RaftNode<P> {
     ) -> Result<Self, openraft::error::Fatal<NdbTypes>> {
         let log_store = NdbLogStore::open(Arc::clone(&txns), pool, group).map_err(fatal_storage)?;
         let state_machine = KvsMachine::open(txns, pool, group).map_err(fatal_storage)?;
+        let raft = Raft::new(
+            node_id,
+            config,
+            MemNetworkFactory::new(Arc::clone(&router), group),
+            log_store.clone(),
+            state_machine.clone(),
+        )
+        .await?;
+        router.register(group, node_id, raft.clone()).await;
+        Ok(Self {
+            raft,
+            log_store,
+            state_machine,
+        })
+    }
+
+    /// Like [`RaftNode::open_mem`], but binds the state machine to shard
+    /// `vshard` of `db/collection` (P9-W4) — `Doc*` commands apply into
+    /// the shard's catalog collection via `engine`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_shard_mem(
+        node_id: NodeId,
+        group: &str,
+        engine: Arc<ndb_index::Engine<P>>,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+    ) -> Result<Self, openraft::error::Fatal<NdbTypes>> {
+        let txns = engine.txns_arc();
+        let pool = Arc::clone(engine.pool());
+        let log_store =
+            NdbLogStore::open(Arc::clone(&txns), &pool, group).map_err(fatal_storage)?;
+        let state_machine =
+            KvsMachine::open_shard(engine, db, collection, vshard, txns, &pool, group)
+                .map_err(fatal_storage)?;
         let raft = Raft::new(
             node_id,
             config,

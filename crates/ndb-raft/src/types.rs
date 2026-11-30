@@ -31,6 +31,19 @@ pub enum SmCommand {
         expected: Option<Vec<u8>>,
         value: Vec<u8>,
     },
+    /// Upsert a document into the shard's collection (P9-W4). `doc` is
+    /// the serde_json encoding of the field map — the state machine
+    /// re-encodes through its own field dictionary, so the command is
+    /// dictionary-agnostic and identical on every replica.
+    ///
+    /// `doc_id == 0` assigns `tag_doc_id(vshard, entry_log_index)` — the
+    /// log index doubles as the per-shard sequence, so allocation needs
+    /// no allocator and survives leader changes. A non-zero `doc_id` is
+    /// preserved verbatim (idempotent replay, shard transfer).
+    DocPut { doc_id: u64, doc: Vec<u8> },
+    /// Remove the document under `doc_id` (a tagged id — self-routing
+    /// via [`doc_id_vshard`]).
+    DocDelete { doc_id: u64 },
 }
 
 impl fmt::Display for SmCommand {
@@ -39,8 +52,25 @@ impl fmt::Display for SmCommand {
             Self::Put { key, .. } => write!(f, "put({})", String::from_utf8_lossy(key)),
             Self::Delete { key } => write!(f, "del({})", String::from_utf8_lossy(key)),
             Self::Cas { key, .. } => write!(f, "cas({})", String::from_utf8_lossy(key)),
+            Self::DocPut { doc_id, .. } => write!(f, "doc_put({doc_id})"),
+            Self::DocDelete { doc_id } => write!(f, "doc_del({doc_id})"),
         }
     }
+}
+
+/// Tagged doc ids (§4.2): the top 16 bits hold the vshard so an id
+/// routes back to its shard; the low 48 bits are the apply entry's raft
+/// log index — unique, monotone in commit order, replica-identical.
+pub const VSHARD_ID_SHIFT: u32 = 48;
+
+/// `doc_id = (vshard << 48) | log_index`.
+pub fn tag_doc_id(vshard: u32, log_index: u64) -> u64 {
+    ((vshard as u64) << VSHARD_ID_SHIFT) | (log_index & ((1u64 << VSHARD_ID_SHIFT) - 1))
+}
+
+/// The vshard that owns `doc_id`.
+pub fn doc_id_vshard(doc_id: u64) -> u32 {
+    (doc_id >> VSHARD_ID_SHIFT) as u32
 }
 
 /// What a committed [`SmCommand`] yields to its client.
