@@ -182,6 +182,130 @@ impl<P: PageIo + Send + Sync + 'static> ShardGroups<P> {
         Ok(opened)
     }
 
+    /// Opens a single vshard group on this node — used when a node
+    /// joins a shard mid-life as a learner (P9-W6/W7); `open_local`
+    /// only opens shards the placement map assigns.
+    pub async fn open_one(
+        &self,
+        engine: Arc<ndb_index::Engine<P>>,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+    ) -> Result<()> {
+        let name = shard_group(db, collection, vshard);
+        let mut groups = self.groups.lock().await;
+        if groups.contains_key(&name) {
+            return Ok(());
+        }
+        let node = RaftNode::open_shard_mem(
+            self.node_id,
+            &name,
+            engine,
+            db,
+            collection,
+            vshard,
+            Arc::clone(&self.router),
+            Arc::clone(&self.config),
+        )
+        .await
+        .map_err(|e| Error::Cluster(format!("open shard group {name}: {e}")))?;
+        groups.insert(name, node);
+        Ok(())
+    }
+
+    /// Closes one local shard group — a simulated replica kill (P9-W6
+    /// failover tests) and the leave-path for shard transfer (W7).
+    /// The raft handle is shut down and unregistered from transport;
+    /// the group's log/state-machine pages remain for a later reopen.
+    pub async fn close_shard(&self, db: &str, collection: &str, vshard: u32) -> Result<()> {
+        let name = shard_group(db, collection, vshard);
+        let node = self.groups.lock().await.remove(&name);
+        if let Some(n) = node {
+            self.router.remove(&name, self.node_id).await;
+            n.raft
+                .shutdown()
+                .await
+                .map_err(|e| Error::Cluster(format!("shutdown {name}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Kills every local shard group — simulated node outage.
+    pub async fn close_all(&self) -> Result<()> {
+        let drained: Vec<(String, RaftNode<P>)> = std::mem::take(&mut *self.groups.lock().await)
+            .into_iter()
+            .collect();
+        for (name, n) in drained {
+            self.router.remove(&name, self.node_id).await;
+            n.raft
+                .shutdown()
+                .await
+                .map_err(|e| Error::Cluster(format!("shutdown {name}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Leader-side: add `node_id` as a learner of this shard group
+    /// (`blocking` waits until the learner's log has caught up). The
+    /// learner must have [`ShardGroups::open_one`]ed locally first.
+    pub async fn add_shard_learner(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        node_id: NodeId,
+        node: ndb_raft::Node,
+        blocking: bool,
+    ) -> Result<()> {
+        let raft = self.raft(db, collection, vshard).await.ok_or_else(|| {
+            Error::NotFound(format!("shard {db}/{collection} v{vshard} not local"))
+        })?;
+        for _ in 0..40 {
+            match raft.add_learner(node_id, node.clone(), blocking).await {
+                Err(openraft::error::RaftError::APIError(
+                    openraft::error::ClientWriteError::ForwardToLeader(_),
+                )) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => {
+                    return Err(Error::Cluster(format!("add_learner {node_id}: {e}")));
+                }
+                Ok(_) => return Ok(()),
+            }
+        }
+        Err(Error::Cluster("add_learner: no leader".into()))
+    }
+
+    /// Leader-side: change this shard group's voter set
+    /// (`ChangeMembers::AddVoters`/`RemoveVoters`/`RemoveNodes`;
+    /// `retain` keeps removed nodes as learners).
+    pub async fn change_membership(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        members: openraft::impls::ChangeMembers<NodeId, ndb_raft::Node>,
+        retain: bool,
+    ) -> Result<()> {
+        let raft = self.raft(db, collection, vshard).await.ok_or_else(|| {
+            Error::NotFound(format!("shard {db}/{collection} v{vshard} not local"))
+        })?;
+        for _ in 0..40 {
+            match raft.change_membership(members.clone(), retain).await {
+                Err(openraft::error::RaftError::APIError(
+                    openraft::error::ClientWriteError::ForwardToLeader(_),
+                )) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => {
+                    return Err(Error::Cluster(format!("change_membership: {e}")));
+                }
+                Ok(_) => return Ok(()),
+            }
+        }
+        Err(Error::Cluster("change_membership: no leader".into()))
+    }
+
     /// Bootstraps one shard group's raft membership — call once per
     /// vshard, on the node listed first in `replicas[vshard]`, after all
     /// replica nodes have opened the group.

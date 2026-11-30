@@ -777,3 +777,358 @@ async fn sharded_reads_scatter_merge() {
         assert!(per.values().all(|&i| i > 0));
     }
 }
+
+/// Shared boot: meta cluster + per-vshard groups opened & initialized.
+async fn boot_cluster(
+    vshards: u32,
+    rf: u8,
+) -> (
+    Arc<MemRouter<MemIo>>,
+    Vec<TestNode>,
+    ndb_cluster::ShardingSpec,
+) {
+    let router = MemRouter::new();
+    let cfg = test_config();
+    let mut nodes = Vec::new();
+    for id in 1..=3u64 {
+        let mut n = TestNode::create(id);
+        let e = n.engine().clone();
+        n.cluster = if id == 1 {
+            Some(
+                Cluster::bootstrap_mem(
+                    1,
+                    info(1),
+                    "ndb-shards",
+                    e.txns_arc(),
+                    e.pool(),
+                    Arc::clone(&router),
+                    Arc::clone(&cfg),
+                )
+                .await
+                .unwrap(),
+            )
+        } else {
+            Some(
+                Cluster::join_mem(
+                    id,
+                    e.txns_arc(),
+                    e.pool(),
+                    Arc::clone(&router),
+                    Arc::clone(&cfg),
+                )
+                .await
+                .unwrap(),
+            )
+        };
+        nodes.push(n);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while nodes[0]
+        .cluster()
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .is_none()
+    {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    nodes[0].cluster().add_member(2, info(2)).await.unwrap();
+    nodes[0].cluster().add_member(3, info(3)).await.unwrap();
+    let spec = nodes[0]
+        .cluster()
+        .enable_sharding(DB, COLL, vshards, rf, Partitioner::Hash, "_id")
+        .await
+        .unwrap();
+    let member_map: BTreeMap<NodeId, ndb_raft::Node> = (1..=3u64)
+        .map(|id| {
+            (
+                id,
+                ndb_raft::Node {
+                    addr: format!("mem://{id}"),
+                },
+            )
+        })
+        .collect();
+    for n in &mut nodes {
+        let e = n.engine().clone();
+        n.shards = Some(Arc::new(ShardGroups::new(
+            n.id,
+            Arc::clone(&router),
+            Arc::clone(&cfg),
+        )));
+        n.shards
+            .as_ref()
+            .unwrap()
+            .open_local(Arc::clone(&e), DB, COLL, &spec)
+            .await
+            .unwrap();
+    }
+    for v in 0..vshards {
+        let first = spec.replicas_of(v)[0];
+        let node = nodes.iter().find(|n| n.id == first).unwrap();
+        node.shards
+            .as_ref()
+            .unwrap()
+            .initialize(DB, COLL, &spec, v, &member_map)
+            .await
+            .unwrap();
+    }
+    (router, nodes, spec)
+}
+
+/// Find a routing key hashing to `vshard` under `spec`.
+fn key_for_vshard(spec: &ndb_cluster::ShardingSpec, vshard: u32) -> Vec<u8> {
+    for i in 0..10_000u32 {
+        let k = format!("key{i}").into_bytes();
+        if spec.vshard_of(&k) == vshard {
+            return k;
+        }
+    }
+    panic!("no key routed to vshard {vshard}");
+}
+
+/// P9-W6 §4.1 kill test, rf=3: lose one replica → the shard re-elects
+/// and writes continue; lose a second → no quorum, writes block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shard_failover_writes_continue_then_block() {
+    use ndb_cluster::ShardWriter;
+    use ndb_common::ids::DocumentId;
+    use ndb_document::{Document, Value};
+
+    let (_router, nodes, spec) = boot_cluster(4, 3).await;
+    let sgs: Vec<Arc<ShardGroups<MemIo>>> = nodes
+        .iter()
+        .map(|n| n.shards.as_ref().unwrap().clone())
+        .collect();
+    let writer = ShardWriter::new(nodes[0].cluster(), &sgs);
+    let put = |key: &[u8]| {
+        let mut f = BTreeMap::new();
+        f.insert("k".to_string(), Value::String("v".into()));
+        let d = Document::new(DocumentId::new(0), f);
+        let k = key.to_vec();
+        let w = &writer;
+        async move { w.put(DB, COLL, &k, &d).await }
+    };
+
+    // Doc on vshard v0 so we can target it.
+    let k0 = key_for_vshard(&spec, 0);
+    let id0 = put(&k0).await.unwrap();
+    assert_eq!(ndb_raft::doc_id_vshard(id0), 0);
+
+    // Kill the shard-0 leader replica.
+    let refs: Vec<&TestNode> = nodes.iter().collect();
+    let leader = wait_shard_leader(&refs, 0, Duration::from_secs(15)).await;
+    let victim = nodes.iter().find(|n| n.id == leader).unwrap();
+    victim
+        .shards
+        .as_ref()
+        .unwrap()
+        .close_shard(DB, COLL, 0)
+        .await
+        .unwrap();
+
+    // The shard re-elects on the survivors — writes continue.
+    let leader2 = wait_shard_leader(&refs, 0, Duration::from_secs(15)).await;
+    assert_ne!(leader2, leader, "killed leader still leader");
+    let k1 = key_for_vshard(&spec, 0);
+    put(&k1)
+        .await
+        .expect("write after 1 replica lost must succeed");
+
+    // Kill a second replica — 1 voter left, no quorum.
+    let victim2 = nodes.iter().find(|n| n.id == leader2).unwrap();
+    victim2
+        .shards
+        .as_ref()
+        .unwrap()
+        .close_shard(DB, COLL, 0)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let k2 = key_for_vshard(&spec, 0);
+    assert!(
+        put(&k2).await.is_err(),
+        "write with quorum lost must not succeed"
+    );
+}
+
+/// P9-W6 §4.4 shard membership: a third node joins a vshard as a
+/// learner, is promoted to voter, receives replicated docs; a removed
+/// voter's writes keep flowing on the new set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shard_membership_learner_promotion() {
+    use ndb_cluster::ShardWriter;
+    use ndb_common::ids::DocumentId;
+    use ndb_document::{Document, Value};
+    use openraft::impls::ChangeMembers;
+
+    // One vshard rf=2 → replicas {a,b}; the third node is the spare.
+    let (_router, nodes, spec) = boot_cluster(1, 2).await;
+    assert_eq!(spec.replicas_of(0).len(), 2);
+    let spare = (1u64..=3)
+        .find(|id| !spec.replicas_of(0).contains(id))
+        .unwrap();
+    let spare_node = nodes.iter().find(|n| n.id == spare).unwrap();
+
+    // Seed a doc first — openraft requires the leader to commit an
+    // entry in its current term before it will accept membership
+    // changes; an initialized-but-unwritten shard has none.
+    let sgs: Vec<Arc<ShardGroups<MemIo>>> = nodes
+        .iter()
+        .map(|n| n.shards.as_ref().unwrap().clone())
+        .collect();
+    let writer = ShardWriter::new(nodes[0].cluster(), &sgs);
+    let mut f = BTreeMap::new();
+    f.insert("k".to_string(), Value::String("seed".into()));
+    let doc = Document::new(DocumentId::new(0), f);
+    writer
+        .put(DB, COLL, &key_for_vshard(&spec, 0), &doc)
+        .await
+        .unwrap();
+
+    // Spare opens the group locally, leader adds it as learner, then
+    // promotes it to voter.
+    let e = spare_node.engine().clone();
+    spare_node
+        .shards
+        .as_ref()
+        .unwrap()
+        .open_one(e, DB, COLL, 0)
+        .await
+        .unwrap();
+
+    let refs: Vec<&TestNode> = nodes.iter().collect();
+    let leader = wait_shard_leader(&refs, 0, Duration::from_secs(15)).await;
+    let leader_sg = nodes
+        .iter()
+        .find(|n| n.id == leader)
+        .unwrap()
+        .shards
+        .as_ref()
+        .unwrap()
+        .clone();
+    leader_sg
+        .add_shard_learner(
+            DB,
+            COLL,
+            0,
+            spare,
+            ndb_raft::Node {
+                addr: format!("mem://{spare}"),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let mut new_set: BTreeMap<NodeId, ndb_raft::Node> = spec
+        .replicas_of(0)
+        .iter()
+        .map(|id| {
+            (
+                *id,
+                ndb_raft::Node {
+                    addr: format!("mem://{id}"),
+                },
+            )
+        })
+        .collect();
+    new_set.insert(
+        spare,
+        ndb_raft::Node {
+            addr: format!("mem://{spare}"),
+        },
+    );
+    leader_sg
+        .change_membership(
+            DB,
+            COLL,
+            0,
+            ChangeMembers::AddVoters(new_set.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Writes now replicate to the promoted voter.
+    let mut f = BTreeMap::new();
+    f.insert("k".to_string(), Value::String("after-promotion".into()));
+    let doc = Document::new(DocumentId::new(0), f);
+    let id = writer
+        .put(DB, COLL, &key_for_vshard(&spec, 0), &doc)
+        .await
+        .unwrap();
+
+    // The spare applies the doc — wait for it on its own engine.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let txn = spare_node.engine().txns().begin().unwrap();
+        let found = spare_node
+            .engine()
+            .collection(&txn, DB, &format!("{COLL}/v0"))
+            .unwrap()
+            .map(|c| c.get(&txn, DocumentId::from(id)).unwrap().is_some())
+            .unwrap_or(false);
+        if found {
+            break;
+        }
+        assert!(Instant::now() < deadline, "spare never applied {id}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Remove an original voter — the new set {spare, other} keeps serving.
+    // Evict the replica that ISN'T currently leader: removing the leader
+    // forces a re-election inside the write retry window (still correct,
+    // but slow and flaky); the voter-set change is what we're testing.
+    let leader2 = wait_shard_leader(&refs, 0, Duration::from_secs(15)).await;
+    let evict = *spec
+        .replicas_of(0)
+        .iter()
+        .find(|id| **id != leader2)
+        .unwrap();
+    nodes
+        .iter()
+        .find(|n| n.id == leader2)
+        .unwrap()
+        .shards
+        .as_ref()
+        .unwrap()
+        .change_membership(
+            DB,
+            COLL,
+            0,
+            ChangeMembers::Batch(vec![
+                ChangeMembers::RemoveVoters(std::collections::BTreeSet::from([evict])),
+                ChangeMembers::RemoveNodes(std::collections::BTreeSet::from([evict])),
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+    nodes
+        .iter()
+        .find(|n| n.id == evict)
+        .unwrap()
+        .shards
+        .as_ref()
+        .unwrap()
+        .close_shard(DB, COLL, 0)
+        .await
+        .unwrap();
+
+    let doc = Document::new(DocumentId::new(0), f_reuse());
+    writer
+        .put(DB, COLL, &key_for_vshard(&spec, 0), &doc)
+        .await
+        .expect("write on the new voter set must succeed");
+}
+
+fn f_reuse() -> BTreeMap<String, ndb_document::Value> {
+    let mut f = BTreeMap::new();
+    f.insert(
+        "k".to_string(),
+        ndb_document::Value::String("post-evict".into()),
+    );
+    f
+}

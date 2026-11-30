@@ -246,9 +246,18 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       filter push-down, freshness on all replicas. Aggregate-pipeline
       merge ($group partials) and shard index-definition propagation
       (text/vector on shards) remain follow-up work.
-- [ ] **P9-W6 Membership + failover** (§4.1, §4.4): add/remove nodes via
-      Raft membership changes; failure detection → per-shard re-election;
-      kill tests — 1 replica lost: writes continue; 2 lost: writes block
+- [x] **P9-W6 Membership + failover** (§4.1, §4.4): `ShardGroups`
+      gained `open_one` (mid-life learner join), `close_shard`/`close_all`
+      (kill + transfer-leave path), `add_shard_learner` (blocking catch-
+      up), `change_membership` (AddVoters/RemoveVoters/RemoveNodes/
+      Batch) — both retry through `ForwardToLeader` (a freshly elected
+      leader can't change membership until it commits an entry in its
+      term). Kill tests per §4.1: rf=3 — close the shard leader →
+      re-election → writes continue; close a second replica → no
+      quorum → writes correctly fail. Membership test: spare node
+      `open_one` → `add_learner` (blocking) → `AddVoters` → writes
+      replicate to it; `RemoveVoters`+`RemoveNodes` of a non-leader
+      replica → new voter set keeps serving.
 - [ ] **P9-W7 Rebalancing + shard transfer** (§4.5): incremental
       snapshot+catch-up moves; explicit ownership transitions (no dual-
       leader writes); resume interrupted transfers; throttling
