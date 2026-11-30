@@ -52,6 +52,27 @@ impl Action {
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+
+    /// Stable name for audit records / logs — single-bit actions only;
+    /// composite masks format as `bits:<hex>`.
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            x if x == Self::READ.0 => "read",
+            x if x == Self::INSERT.0 => "insert",
+            x if x == Self::UPDATE.0 => "update",
+            x if x == Self::DELETE.0 => "delete",
+            x if x == Self::FIND.0 => "find",
+            x if x == Self::SEARCH.0 => "search",
+            x if x == Self::CREATE_COLLECTION.0 => "create_collection",
+            x if x == Self::DROP_COLLECTION.0 => "drop_collection",
+            x if x == Self::INDEX_ADMIN.0 => "index_admin",
+            x if x == Self::DB_ADMIN.0 => "db_admin",
+            x if x == Self::USER_ADMIN.0 => "user_admin",
+            x if x == Self::BACKUP.0 => "backup",
+            x if x == Self::ADMIN.0 => "admin",
+            _ => "other",
+        }
+    }
 }
 
 /// The scope a [`Privilege`] applies to (spec §17.2 "database-level",

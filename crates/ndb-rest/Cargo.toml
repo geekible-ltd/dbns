@@ -17,6 +17,7 @@ ndb-analyzer = { path = "../ndb-analyzer" }
 ndb-config = { path = "../ndb-config" }
 ndb-cluster = { path = "../ndb-cluster" }
 ndb-security = { path = "../ndb-security" }
+ndb-audit = { path = "../ndb-audit" }
 ndb-page = { path = "../ndb-page" }
 ndb-transaction = { path = "../ndb-transaction" }
 ndb-buffer = { path = "../ndb-buffer" }

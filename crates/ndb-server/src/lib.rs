@@ -121,10 +121,32 @@ pub async fn run(config_path: &Path) -> Result<()> {
         None
     };
 
+    // ---- audit (§17.5) ----------------------------------------------------
+    // Tamper-evident chained log beside the data files — independent of
+    // `authentication_enabled` so admin/data ops are still recorded in
+    // open mode. A broken chain (mid-file tampering) fails the boot.
+    let audit = if config.security.audit_enabled {
+        let a = ndb_audit::Audit::open(&config.storage.path)
+            .map_err(|e| Error::Config(format!("audit log: {e}")))?;
+        a.try_emit(
+            ndb_audit::AuditKind::AdminAction,
+            ndb_audit::AuditOutcome::Success,
+            None,
+            "node",
+            format!("boot node={}", config.node.id),
+        )
+        .map_err(|e| Error::Config(format!("audit log: {e}")))?;
+        info!("audit logging enabled — tamper-evident chain (§17.5)");
+        Some(Arc::new(a))
+    } else {
+        None
+    };
+
     // ---- REST (§15) -------------------------------------------------------
     let mut state = ndb_rest::AppState::new(Arc::clone(&engine));
     state.security = security.clone();
     state.cluster = server_cluster.clone();
+    state.audit = audit.clone();
     // The stress runner dials the gRPC listener on loopback. Under TLS
     // it verifies the server cert against the client-CA trust root
     // (one-CA-per-cluster convention); without a client CA the dial
@@ -149,6 +171,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let mut grpc_state = ndb_grpc::ServerState::new(Arc::clone(&engine));
     grpc_state.cluster = server_cluster.clone();
     grpc_state.security = security.clone();
+    grpc_state.audit = audit.clone();
     let grpc_state = Arc::new(grpc_state);
     let svc = ndb_grpc::services(Arc::clone(&grpc_state));
     // One interceptor for every public service — open mode is a no-op.

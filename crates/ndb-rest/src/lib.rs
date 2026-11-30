@@ -18,6 +18,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use serde_json::{Value as J, json};
 
+use ndb_audit::{AuditKind, AuditOutcome};
 use ndb_common::error::Error;
 use ndb_document::{Schema, json as djson};
 use ndb_page::PageIo;
@@ -46,6 +47,9 @@ pub struct AppState<P: PageIo + Send + Sync + 'static> {
     /// Cluster serving facade — `Some` when `cluster.enabled` (P9-W9).
     /// Doc ops route through it whenever the collection is sharded.
     pub cluster: Option<Arc<ndb_cluster::ServerCluster<P>>>,
+    /// Tamper-evident audit log — `Some` when `security.audit_enabled`
+    /// (§17.5). Emission is best-effort; the chain is verified at boot.
+    pub audit: Option<Arc<ndb_audit::Audit>>,
 }
 
 impl<P: PageIo + Send + Sync + 'static> AppState<P> {
@@ -60,6 +64,7 @@ impl<P: PageIo + Send + Sync + 'static> AppState<P> {
             grpc_ca: Mutex::new(None),
             stress: Mutex::new(None),
             cluster: None,
+            audit: None,
         }
     }
 
@@ -79,8 +84,47 @@ impl<P: PageIo + Send + Sync + 'static> AppState<P> {
             Some(_) => {
                 let dir = Directory::new(&self.engine);
                 let txn = dir.read_txn()?;
-                Ok(dir.authorize(&txn, principal, action, db, coll)?)
+                match dir.authorize(&txn, principal, action, db, coll) {
+                    Ok(acc) => Ok(acc),
+                    Err(e) => {
+                        // §17.5 "failed access attempts" — every RBAC
+                        // denial lands in the audit chain.
+                        let target = match coll {
+                            Some(c) => format!("{db}/{c}"),
+                            None => db.to_string(),
+                        };
+                        self.audit(
+                            AuditKind::AccessDenied,
+                            AuditOutcome::Denied,
+                            Some(principal),
+                            target,
+                            format!("action:{}", action.name()),
+                        );
+                        Err(e.into())
+                    }
+                }
             }
+        }
+    }
+
+    /// §17.5 emission helper — no-op when `audit_enabled` is off;
+    /// write failures are logged inside `Audit::emit`.
+    pub(crate) fn audit(
+        &self,
+        kind: AuditKind,
+        outcome: AuditOutcome,
+        p: Option<&Principal>,
+        target: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        if let Some(a) = &self.audit {
+            a.emit(
+                kind,
+                outcome,
+                p.map(|p| (p.name.as_str(), p.tenant.as_str())),
+                target,
+                detail,
+            );
         }
     }
 }
@@ -290,6 +334,7 @@ async fn create_database<P: PageIo + Send + Sync + 'static>(
     dir.set_db_owner(&mut txn, &body.name, &owner)
         .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::DatabaseModify, AuditOutcome::Success, Some(&p.0), body.name.clone(), format!("create owner={owner}"));
     Ok((StatusCode::CREATED, Json(json!({ "database": body.name }))))
 }
 
@@ -330,6 +375,7 @@ async fn drop_database<P: PageIo + Send + Sync + 'static>(
         .remove_db_owner(&mut txn, &db)
         .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::DatabaseModify, AuditOutcome::Success, Some(&p.0), db.clone(), "drop");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -384,6 +430,9 @@ async fn create_collection<P: PageIo + Send + Sync + 'static>(
             .await
             .map_err(ApiError::from)?;
     }
+    st.audit(AuditKind::CollectionModify, AuditOutcome::Success, Some(&p.0),
+             format!("{db}/{}", body.name),
+             if st.cluster.is_some() { "create+shard" } else { "create" });
     Ok((
         StatusCode::CREATED,
         Json(json!({ "collection": body.name, "database": db })),
@@ -496,6 +545,7 @@ async fn drop_collection<P: PageIo + Send + Sync + 'static>(
         .drop_collection(&mut txn, &db, &coll)
         .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::CollectionModify, AuditOutcome::Success, Some(&p.0), format!("{db}/{coll}"), "drop");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1216,6 +1266,7 @@ async fn create_index<P: PageIo + Send + Sync + 'static>(
         }
     }
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::IndexModify, AuditOutcome::Success, Some(&p.0), format!("{db}/{coll}"), format!("create {kind}:{name}"));
     Ok((StatusCode::CREATED, Json(json!({ "index": name }))))
 }
 
@@ -1235,6 +1286,7 @@ async fn drop_index<P: PageIo + Send + Sync + 'static>(
     }
     .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::IndexModify, AuditOutcome::Success, Some(&p.0), format!("{db}/{coll}"), format!("drop {kind}:{name}"));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1285,6 +1337,7 @@ async fn rebuild_index<P: PageIo + Send + Sync + 'static>(
     }
     .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::IndexModify, AuditOutcome::Success, Some(&p.0), format!("{db}/{coll}"), format!("rebuild {kind}:{name}"));
     Ok(Json(json!({ "index": name, "rebuilt": true })))
 }
 
@@ -1483,6 +1536,7 @@ async fn stress_start<P: PageIo + Send + Sync + 'static>(
         .ok_or_else(|| ApiError(Error::InvalidInput("gRPC target not configured".into())))?;
     let h = ndb_stress::start(cfg, target, st.grpc_ca.lock().unwrap().clone());
     let snap = h.snapshot();
+    st.audit(AuditKind::AdminAction, AuditOutcome::Success, Some(&p.0), "stress", "start");
     *st.stress.lock().unwrap() = Some(h);
     Ok(Json(snap))
 }
@@ -1509,6 +1563,7 @@ async fn stress_stop<P: PageIo + Send + Sync + 'static>(
     match st.stress.lock().unwrap().as_ref() {
         Some(h) => {
             h.stop();
+            st.audit(AuditKind::AdminAction, AuditOutcome::Success, Some(&p.0), "stress", "stop");
             Ok(Json(json!({ "stopping": true })))
         }
         None => Err(ApiError(Error::NotFound("no stress run".into()))),
@@ -1541,12 +1596,16 @@ async fn login<P: PageIo + Send + Sync + 'static>(
         .authenticate_password(&txn, &body.name, &body.password)
         .map_err(ApiError::from)?
     else {
+        st.audit(AuditKind::Authentication, AuditOutcome::Failure, None,
+                 &body.name, "password");
         return Ok((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid credentials" })),
         )
             .into_response());
     };
+    st.audit(AuditKind::Authentication, AuditOutcome::Success,
+             Some(&p), &body.name, "password");
     let token = sec.sessions.issue(p.clone());
     Ok(Json(json!({
         "token": token,
@@ -1573,7 +1632,10 @@ async fn logout<P: PageIo + Send + Sync + 'static>(
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .unwrap_or("");
-    Ok(Json(json!({ "revoked": sec.sessions.revoke(token) })))
+    let revoked = sec.sessions.revoke(token);
+    st.audit(AuditKind::Authentication, AuditOutcome::Success, None,
+             "session", if revoked { "logout" } else { "logout:unknown-token" });
+    Ok(Json(json!({ "revoked": revoked })))
 }
 
 #[derive(Deserialize)]
@@ -1609,6 +1671,7 @@ async fn admin_create_user<P: PageIo + Send + Sync + 'static>(
     st.gate(&p.0, Action::USER_ADMIN, "_ndb", None)?;
     let dir = Directory::new(&st.engine);
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
+    let roles_dbg = format!("{:?}", body.roles);
     dir.create_user(
         &mut txn,
         &body.name,
@@ -1618,6 +1681,7 @@ async fn admin_create_user<P: PageIo + Send + Sync + 'static>(
     )
     .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::UserCreate, AuditOutcome::Success, Some(&p.0), body.name.clone(), format!("tenant:{} roles:{roles_dbg}", body.tenant));
     Ok((
         StatusCode::CREATED,
         Json(json!({ "user": body.name, "tenant": body.tenant })),
@@ -1644,6 +1708,7 @@ async fn admin_issue_key<P: PageIo + Send + Sync + 'static>(
         .issue_api_key(&mut txn, &name, &body.label)
         .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::KeyIssue, AuditOutcome::Success, Some(&p.0), name.clone(), &body.label);
     Ok((
         StatusCode::CREATED,
         Json(json!({ "user": name, "api_key": key,
@@ -1662,6 +1727,7 @@ async fn admin_revoke_key<P: PageIo + Send + Sync + 'static>(
     dir.revoke_api_key(&mut txn, &name, &id)
         .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::KeyRevoke, AuditOutcome::Success, Some(&p.0), name.clone(), &id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1703,6 +1769,7 @@ async fn admin_create_tenant<P: PageIo + Send + Sync + 'static>(
     )
     .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
+    st.audit(AuditKind::AdminAction, AuditOutcome::Success, Some(&p.0), body.name.clone(), "tenant:create");
     Ok((
         StatusCode::CREATED,
         Json(json!({ "tenant": body.name })),

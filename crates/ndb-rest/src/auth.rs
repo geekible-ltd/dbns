@@ -14,6 +14,7 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::Response;
+use ndb_audit::{AuditKind, AuditOutcome};
 use ndb_page::PageIo;
 use ndb_security::{Principal, GLOBAL_TENANT};
 use std::sync::Arc;
@@ -50,16 +51,35 @@ pub async fn auth_middleware<P: PageIo + Send + Sync + 'static>(
     if UNAUTHENTICATED.contains(&req.uri().path()) {
         return Ok(next.run(req).await);
     }
-    let token = req
+    let Some(token) = req
         .headers()
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let principal = sec
-        .authenticate_bearer(&st.engine, token)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    else {
+        st.audit(
+            AuditKind::Authentication,
+            AuditOutcome::Failure,
+            None,
+            req.uri().path(),
+            "missing credential",
+        );
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let principal = match sec.authenticate_bearer(&st.engine, token) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            st.audit(
+                AuditKind::Authentication,
+                AuditOutcome::Failure,
+                None,
+                req.uri().path(),
+                "unknown bearer token",
+            );
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
     req.extensions_mut().insert(principal);
     Ok(next.run(req).await)
 }

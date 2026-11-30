@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use ndb_audit::{AuditKind, AuditOutcome};
 use ndb_page::PageIo;
 use ndb_security::{Access, Action, Directory, Principal, GLOBAL_TENANT};
 use tonic::service::Interceptor;
@@ -54,13 +55,21 @@ impl<P: PageIo + Send + Sync + 'static> Interceptor for Authz<P> {
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string);
         let p = match token {
-            Some(t) => sec
-                .authenticate_bearer(&self.0.engine, &t)
-                .map_err(|e| Status::internal(format!("auth: {e}")))?
-                .ok_or_else(|| Status::unauthenticated("invalid token"))?,
-            None => self
-                .principal_from_client_cert(&req)
-                .ok_or_else(|| Status::unauthenticated("no credential"))?,
+            Some(t) => match sec.authenticate_bearer(&self.0.engine, &t) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    self.audit_fail("bearer:unknown-token");
+                    return Err(Status::unauthenticated("invalid token"));
+                }
+                Err(e) => return Err(Status::internal(format!("auth: {e}"))),
+            },
+            None => match self.principal_from_client_cert(&req) {
+                Some(p) => p,
+                None => {
+                    self.audit_fail("no credential / unusable client cert");
+                    return Err(Status::unauthenticated("no credential"));
+                }
+            },
         };
         req.extensions_mut().insert(p);
         Ok(req)
@@ -68,6 +77,19 @@ impl<P: PageIo + Send + Sync + 'static> Interceptor for Authz<P> {
 }
 
 impl<P: PageIo + Send + Sync + 'static> Authz<P> {
+    /// §17.5 failed-authentication event (best-effort).
+    fn audit_fail(&self, detail: &str) {
+        if let Some(a) = &self.0.audit {
+            a.emit(
+                AuditKind::Authentication,
+                AuditOutcome::Failure,
+                None,
+                "grpc",
+                detail,
+            );
+        }
+    }
+
     /// Leaf client-cert CN → user record → principal (mTLS hook).
     /// `None` when the connection presents no usable cert or the CN
     /// names no active user — certificate auth never fails open.
@@ -119,8 +141,40 @@ impl<P: PageIo + Send + Sync + 'static> ServerState<P> {
                     .read_txn()
                     .map_err(|e| Status::internal(format!("auth txn: {e}")))?;
                 dir.authorize(&txn, principal, action, db, coll)
-                    .map_err(|e| Status::permission_denied(e.to_string()))
+                    .map_err(|e| {
+                        self.audit(
+                            AuditKind::AccessDenied,
+                            AuditOutcome::Denied,
+                            Some(principal),
+                            match coll {
+                                Some(c) => format!("{db}/{c}"),
+                                None => db.to_string(),
+                            },
+                            format!("action:{}", action.name()),
+                        );
+                        Status::permission_denied(e.to_string())
+                    })
             }
+        }
+    }
+
+    /// §17.5 emission helper — no-op when `audit_enabled` is off.
+    pub(crate) fn audit(
+        &self,
+        kind: AuditKind,
+        outcome: AuditOutcome,
+        p: Option<&Principal>,
+        target: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        if let Some(a) = &self.audit {
+            a.emit(
+                kind,
+                outcome,
+                p.map(|p| (p.name.as_str(), p.tenant.as_str())),
+                target,
+                detail,
+            );
         }
     }
 }

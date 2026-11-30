@@ -105,6 +105,9 @@ pub struct ServerState<P: PageIo + Send + Sync + 'static> {
     pub cluster: Option<Arc<ndb_cluster::ServerCluster<P>>>,
     /// `Some` = authn/RBAC enforced (§17); `None` = open access mode.
     pub security: Option<Arc<ndb_security::Security>>,
+    /// Tamper-evident audit log — `Some` when `security.audit_enabled`
+    /// (§17.5). Emission is best-effort; the chain is verified at boot.
+    pub audit: Option<Arc<ndb_audit::Audit>>,
 }
 
 impl<P: PageIo + Send + Sync + 'static> ServerState<P> {
@@ -115,6 +118,7 @@ impl<P: PageIo + Send + Sync + 'static> ServerState<P> {
             started: std::time::Instant::now(),
             cluster: None,
             security: None,
+            audit: None,
         }
     }
 
@@ -170,6 +174,7 @@ impl<P: PageIo + Send + Sync + 'static> DatabaseService for DbSvc<P> {
             .set_db_owner(&mut txn, &name, &p.tenant)
             .map_err(to_status)?;
         txn.commit().map_err(to_status)?;
+        self.0.audit(ndb_audit::AuditKind::DatabaseModify, ndb_audit::AuditOutcome::Success, Some(&p), name.clone(), "create");
         Ok(Response::new(DbStatus {
             ok: true,
             detail: name,
@@ -213,6 +218,7 @@ impl<P: PageIo + Send + Sync + 'static> DatabaseService for DbSvc<P> {
             .remove_db_owner(&mut txn, &name)
             .map_err(to_status)?;
         txn.commit().map_err(to_status)?;
+        self.0.audit(ndb_audit::AuditKind::DatabaseModify, ndb_audit::AuditOutcome::Success, Some(&p), name.clone(), "drop");
         Ok(Response::new(DbStatus {
             ok: true,
             detail: name,
@@ -272,6 +278,7 @@ impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
                 .await
                 .map_err(to_status)?;
         }
+        self.0.audit(ndb_audit::AuditKind::CollectionModify, ndb_audit::AuditOutcome::Success, Some(&p), format!("{}/{}", req.database, req.name), if self.0.cluster.is_some() { "create+shard" } else { "create" });
         Ok(Response::new(CollStatus {
             ok: true,
             detail: req.name,
@@ -325,6 +332,7 @@ impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
             .drop_collection(&mut txn, &req.database, &req.collection)
             .map_err(to_status)?;
         txn.commit().map_err(to_status)?;
+        self.0.audit(ndb_audit::AuditKind::CollectionModify, ndb_audit::AuditOutcome::Success, Some(&p), format!("{}/{}", req.database, req.collection), "drop");
         Ok(Response::new(CollStatus {
             ok: true,
             detail: req.collection,
@@ -1046,6 +1054,7 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
             }
         }
         txn.commit().map_err(to_status)?;
+        self.0.audit(ndb_audit::AuditKind::IndexModify, ndb_audit::AuditOutcome::Success, Some(&p), format!("{}/{}", req.database, req.collection), format!("create {}", req.name));
         Ok(Response::new(DbStatus {
             ok: true,
             detail: req.name,
@@ -1069,6 +1078,7 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
         }
         .map_err(to_status)?;
         txn.commit().map_err(to_status)?;
+        self.0.audit(ndb_audit::AuditKind::IndexModify, ndb_audit::AuditOutcome::Success, Some(&p), format!("{}/{}", req.database, req.collection), format!("drop {}", req.name));
         Ok(Response::new(DbStatus {
             ok: true,
             detail: req.name,
@@ -1115,6 +1125,7 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
         }
         .map_err(to_status)?;
         txn.commit().map_err(to_status)?;
+        self.0.audit(ndb_audit::AuditKind::IndexModify, ndb_audit::AuditOutcome::Success, Some(&p), format!("{}/{}", req.database, req.collection), format!("rebuild {}", req.name));
         Ok(Response::new(DbStatus {
             ok: true,
             detail: req.name,

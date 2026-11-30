@@ -1,0 +1,18 @@
+[package]
+name = "ndb-audit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ndb-common.workspace = true
+serde.workspace = true
+bincode.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+crc32fast.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

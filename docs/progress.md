@@ -429,8 +429,29 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       refuses boot. Follow-up: KMS providers, DEK rotation tooling
       (re-encrypt via backup/restore), shard-transfer resealing,
       tag-read batching.
-- [ ] P10-W5 audit logging — tamper-resistant hash-chained records
-      for the §17.5 event list
+- [x] **P10-W5 audit logging** (§17.5): `ndb-audit` — append-only
+      `audit.dbns` beside the data files; framed records
+      (`len‖bincode‖crc32`) form a keyed hash chain
+      (`prev` = prior record MAC, `mac` = HMAC-SHA256 of the record
+      body under `audit.key`, 0600). Open verifies the whole chain:
+      torn final frame truncates like a WAL tail; mid-file CRC/MAC/
+      seq/prev failure fails the boot (`Security`). Emission sites:
+      REST middleware + gRPC interceptor (auth failures), `gate()`
+      in both (every RBAC denial → AccessDenied with principal +
+      action name), login/logout, and the mutating handlers —
+      db/collection/index create+drop+rebuild, user create, api-key
+      issue/revoke, tenant create, stress runner, node boot.
+      Data-op reads/writes are deliberately not audited (§17.5 has
+      no per-document category). fsync every 32 emits; emit is
+      best-effort (`tracing::error`, never fails the audited op).
+      Tests: 6 crate tests (roundtrip, reopen-chain, bit-flip
+      detection, wrong key, torn tail vs tamper, truncation bounds)
+      + e2e `tests/audit.rs` — real server, 401/403/login/admin ops
+      produce the ordered event sequence, chain verifies, restart
+      continues the same chain. Follow-up: chain-head anchoring
+      (external SIEM export is the only defence against full-file
+      rewrite — documented in the module docs), admin tail-query
+      endpoint, log rotation, login rate-limiting.
 - [ ] P10-W6 backup/restore — full + incremental + PITR + encrypted
       archives + restore validation (§18)
 
