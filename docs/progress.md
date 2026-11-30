@@ -205,9 +205,17 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       derived from leader heartbeat-ack metrics. Test: full 3-node
       lifecycle incl. kill→fence→remove and crash→restart rejoin.
       Shard membership/placement fields land in P9-W3.
-- [ ] **P9-W3 Virtual shard model** (§4.3): consistent-hash vshard map
-      (256 default, configurable), hash/range/tenant partitioners,
-      placement vshard→replica-set, per-shard Raft groups + leader tracking
+- [x] **P9-W3 Virtual shard model** (§4.3): `ndb-cluster::shard` —
+      Partitioner (Hash/Range/Tenant over FNV-1a + BE-range buckets),
+      `ShardingSpec` (count, rf, key_path, explicit `replicas[vshard]`)
+      stored in `ClusterMetadata.shards`; rendezvous (HRW) initial
+      placement → `enable_sharding`/`shard_map`/`route`; group-aware
+      transport (MemRouter + TCP keyed `(group, node)`); `ShardGroups`
+      per-node registry (open_local/initialize/raft/sm). Tests:
+      partitioner determinism/order/co-location, placement balance +
+      minimal-movement, 3-node cluster → 8 vshard groups rf=2 elect +
+      replicate independently, non-replicas hold nothing. ADR-009.
+      Rebalancing edits land in P9-W7.
 - [ ] **P9-W4 Replicated write path** (§4.1–4.2): write → shard leader →
       raft log → majority → apply into Engine txn; commit-index ↔
       WAL/txn-seq coordination; idempotent apply; majority-ack semantics

@@ -9,6 +9,13 @@ architectural decisions. This file is a working summary, not a replacement.
 
 ## Current state
 
+Phase 9 P9-W1+W2+W3 complete — consensus, membership, shard model
+(see `docs/progress.md`, ADR-008, ADR-009):
+- `ndb-cluster::shard` — Partitioner (Hash/Range/Tenant), versioned
+  `ShardingSpec` in `ClusterMetadata.shards`, rendezvous placement,
+  `enable_sharding`/`route`; group-aware `(group,node)` transport;
+  `ShardGroups` opens one raft group per local replica — 8 groups
+  elect/replicate independently in tests.
 Phase 9 P9-W1+W2 complete — consensus + cluster membership (see
 `docs/progress.md`, ADR-008):
 - `ndb-cluster` — `ClusterMetadata` blob in the meta group's KV (node

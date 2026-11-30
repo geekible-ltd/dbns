@@ -118,13 +118,13 @@ impl TestNode {
         let raft = Raft::new(
             self.id,
             Arc::clone(cfg),
-            ndb_raft::MemNetworkFactory::new(Arc::clone(router)),
+            ndb_raft::MemNetworkFactory::new(Arc::clone(router), GROUP),
             log_store,
             sm.clone(),
         )
         .await
         .unwrap();
-        router.register(self.id, raft.clone()).await;
+        router.register(GROUP, self.id, raft.clone()).await;
         self.raft = Some(raft);
         self.sm = Some(sm);
     }
@@ -136,15 +136,19 @@ impl TestNode {
         let raft = Raft::new(
             self.id,
             Arc::clone(cfg),
-            TcpNetworkFactory::<MemIo>::new(self.id),
+            TcpNetworkFactory::<MemIo>::new(self.id, GROUP),
             log_store,
             sm.clone(),
         )
         .await
         .unwrap();
-        let serve_raft = raft.clone();
         let addr = addr.to_string();
-        tokio::spawn(async move { serve_tcp(&addr, serve_raft).await });
+        // The server endpoint resolves (group, self) — a per-node router
+        // holding just this node's handle does that job.
+        let groups = MemRouter::new();
+        groups.register(GROUP, self.id, raft.clone()).await;
+        let self_id = self.id;
+        tokio::spawn(async move { serve_tcp(&addr, self_id, groups).await });
         self.raft = Some(raft);
         self.sm = Some(sm);
     }

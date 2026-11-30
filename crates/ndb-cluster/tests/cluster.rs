@@ -268,7 +268,7 @@ async fn cluster_membership_lifecycle() {
     let mut n3 = nodes.pop().unwrap();
     let dead_raft = n3.cluster.take().unwrap().raft().clone();
     let _ = dead_raft.shutdown().await;
-    router.remove(3).await;
+    router.remove_node(3).await;
     drop(n3);
 
     // The remaining cluster is still writable — writes + removals proceed.

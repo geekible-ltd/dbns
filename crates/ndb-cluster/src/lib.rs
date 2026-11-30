@@ -16,6 +16,8 @@
 //! The two-phase CAS trail (`Joining`/`Leaving`) keeps a crashed
 //! membership change resumable — metadata always says what was in flight.
 
+pub mod shard;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +30,8 @@ use ndb_raft::{MemRouter, NdbRaft, Node, NodeId, RaftNode, SmCommand};
 use ndb_transaction::TxnManager;
 use openraft::rt::{Instant as _, WatchReceiver};
 use openraft::Config;
+
+pub use shard::{place_vshards, shard_group, Partitioner, ShardGroups, ShardingSpec};
 
 /// Raft group name + SM key for the cluster-metadata blob.
 pub const GROUP: &str = "cluster-meta";
@@ -83,6 +87,10 @@ pub struct ClusterMetadata {
     pub config_version: u64,
     /// §4.4 node membership (id → record).
     pub nodes: BTreeMap<NodeId, NodeInfo>,
+    /// §4.3/§4.4 shard membership + replica placement, keyed
+    /// `"db/collection"`.
+    #[serde(default)]
+    pub shards: BTreeMap<String, ShardingSpec>,
 }
 
 impl ClusterMetadata {
@@ -92,6 +100,7 @@ impl ClusterMetadata {
             cluster_id: cluster_id.to_string(),
             config_version: 0,
             nodes: BTreeMap::new(),
+            shards: BTreeMap::new(),
         }
     }
 
@@ -208,7 +217,10 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
     /// Leader-only metadata mutation: read → `edit` → CAS-write the
     /// blob. Retries while another mutation wins the CAS race.
     /// `client_write` forwards non-leader errors to the caller.
-    pub async fn mutate_meta(&self, edit: impl Fn(&mut ClusterMetadata)) -> Result<()> {
+    pub async fn mutate_meta(
+        &self,
+        edit: impl Fn(&mut ClusterMetadata) -> Result<()>,
+    ) -> Result<()> {
         for _ in 0..16 {
             let current = self
                 .group
@@ -219,7 +231,7 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
                 Some(bytes) => ClusterMetadata::decode(bytes)?,
                 None => ClusterMetadata::new(""),
             };
-            edit(&mut meta);
+            edit(&mut meta)?;
             meta.config_version += 1;
             let value = to_bytes(&meta).map_err(cluster_err)?;
             let resp = self
@@ -274,6 +286,7 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
         let node = info.raft_node();
         self.mutate_meta(|m| {
             m.nodes.insert(id, info.clone());
+            Ok(())
         })
         .await?;
 
@@ -293,6 +306,7 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
             if let Some(n) = m.nodes.get_mut(&id) {
                 n.state = NodeState::Active;
             }
+            Ok(())
         })
         .await
     }
@@ -303,6 +317,7 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
             if let Some(n) = m.nodes.get_mut(&id) {
                 n.state = NodeState::Leaving;
             }
+            Ok(())
         })
         .await?;
 
@@ -323,6 +338,7 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
 
         self.mutate_meta(|m| {
             m.nodes.remove(&id);
+            Ok(())
         })
         .await
     }
@@ -334,8 +350,76 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
             if let Some(n) = m.nodes.get_mut(&id) {
                 n.state = NodeState::Down;
             }
+            Ok(())
         })
         .await
+    }
+
+    // ── sharding (§4.3) ────────────────────────────────────────────
+
+    /// Leader-side: turn on sharding for `db/collection` — computes
+    /// rendezvous placement over current Active nodes and CAS-inserts
+    /// the spec. Errors if the collection is already sharded or `rf`
+    /// exceeds the Active node count.
+    pub async fn enable_sharding(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard_count: u32,
+        replication_factor: u8,
+        partitioner: Partitioner,
+        key_path: &str,
+    ) -> Result<ShardingSpec> {
+        let key = format!("{db}/{collection}");
+        let active: Vec<NodeId> = self
+            .metadata()?
+            .nodes
+            .iter()
+            .filter(|(_, i)| i.state == NodeState::Active)
+            .map(|(&id, _)| id)
+            .collect();
+        if active.len() < replication_factor as usize {
+            return Err(Error::Cluster(format!(
+                "need {replication_factor} active nodes for rf, have {}",
+                active.len()
+            )));
+        }
+        let replicas = place_vshards(&active, vshard_count, replication_factor);
+        let spec = ShardingSpec {
+            format_version: shard::SHARD_FORMAT_VERSION,
+            vshard_count,
+            replication_factor,
+            partitioner,
+            key_path: key_path.to_string(),
+            replicas,
+        };
+        self.mutate_meta(|m| {
+            if m.shards.contains_key(&key) {
+                return Err(Error::Cluster(format!("{key} is already sharded")));
+            }
+            m.shards.insert(key.clone(), spec.clone());
+            Ok(())
+        })
+        .await?;
+        Ok(spec)
+    }
+
+    /// The collection's sharding record, if enabled.
+    pub fn shard_map(&self, db: &str, collection: &str) -> Result<Option<ShardingSpec>> {
+        Ok(self
+            .metadata()?
+            .shards
+            .get(&format!("{db}/{collection}"))
+            .cloned())
+    }
+
+    /// Full route: key → (vshard, replica set) per §4.3/§14.
+    pub fn route(&self, db: &str, collection: &str, key: &[u8]) -> Result<(u32, Vec<NodeId>)> {
+        let spec = self
+            .shard_map(db, collection)?
+            .ok_or_else(|| Error::NotFound(format!("{db}/{collection} is not sharded")))?;
+        let v = spec.vshard_of(key);
+        Ok((v, spec.replicas_of(v).to_vec()))
     }
 
     // ── derived views ───────────────────────────────────────────────

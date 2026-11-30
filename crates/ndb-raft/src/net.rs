@@ -38,7 +38,15 @@ use crate::types::{from_bytes, to_bytes, NdbRaft, NdbTypes, Node, NodeId};
 // ── wire format ───────────────────────────────────────────────────────
 
 #[derive(Serialize, Deserialize)]
-enum RaftRequest {
+struct RaftRequest {
+    /// Which raft group the RPC targets — one TCP endpoint serves every
+    /// group hosted on the node.
+    group: String,
+    kind: RaftRequestKind,
+}
+
+#[derive(Serialize, Deserialize)]
+enum RaftRequestKind {
     Append(AppendEntriesRequest<NdbTypes>),
     Vote(VoteRequest<NdbTypes>),
     /// Full snapshot install: vote + snapshot meta + serialized body.
@@ -77,10 +85,12 @@ async fn read_frame<T: serde::de::DeserializeOwned>(s: &mut TcpStream) -> std::i
 
 // ── in-process transport ─────────────────────────────────────────────
 
-/// Shared registry of in-process raft nodes; `MemNetworkFactory` clones
-/// the `Arc` so every client's factory sees the same cluster.
+/// Shared registry of in-process raft handles keyed `(group, node)` —
+/// one physical node hosts the meta group plus every local shard
+/// replica, so the group is part of the lookup. `MemNetworkFactory`
+/// binds one group; clones of the `Arc` see the same cluster.
 pub struct MemRouter<P: PageIo + Send + Sync + 'static> {
-    nodes: Mutex<BTreeMap<NodeId, NdbRaft<P>>>,
+    nodes: Mutex<BTreeMap<(String, NodeId), NdbRaft<P>>>,
 }
 
 impl<P: PageIo + Send + Sync + 'static> Default for MemRouter<P> {
@@ -96,28 +106,46 @@ impl<P: PageIo + Send + Sync + 'static> MemRouter<P> {
         Arc::new(Self::default())
     }
 
-    /// Register a live raft handle under its node id.
-    pub async fn register(&self, id: NodeId, raft: NdbRaft<P>) {
-        self.nodes.lock().await.insert(id, raft);
+    /// Register a live raft handle under its group + node id.
+    pub async fn register(&self, group: &str, id: NodeId, raft: NdbRaft<P>) {
+        self.nodes
+            .lock()
+            .await
+            .insert((group.to_string(), id), raft);
     }
 
-    /// Drop a node — simulates it going down (calls become Unreachable).
-    pub async fn remove(&self, id: NodeId) {
-        self.nodes.lock().await.remove(&id);
+    /// Drop a node's handle in one group — simulates that replica going
+    /// down (calls become Unreachable).
+    pub async fn remove(&self, group: &str, id: NodeId) {
+        self.nodes.lock().await.remove(&(group.to_string(), id));
     }
 
-    async fn get(&self, id: NodeId) -> Option<NdbRaft<P>> {
-        self.nodes.lock().await.get(&id).cloned()
+    /// Drop every group handle for a node — a full node outage.
+    pub async fn remove_node(&self, id: NodeId) {
+        self.nodes.lock().await.retain(|(_, n), _| *n != id);
+    }
+
+    /// A node's handle in one group (in-process dispatch + TCP serving).
+    pub async fn get(&self, group: &str, id: NodeId) -> Option<NdbRaft<P>> {
+        self.nodes
+            .lock()
+            .await
+            .get(&(group.to_string(), id))
+            .cloned()
     }
 }
 
 pub struct MemNetworkFactory<P: PageIo + Send + Sync + 'static> {
     router: Arc<MemRouter<P>>,
+    group: String,
 }
 
 impl<P: PageIo + Send + Sync + 'static> MemNetworkFactory<P> {
-    pub fn new(router: Arc<MemRouter<P>>) -> Self {
-        Self { router }
+    pub fn new(router: Arc<MemRouter<P>>, group: &str) -> Self {
+        Self {
+            router,
+            group: group.to_string(),
+        }
     }
 }
 
@@ -127,6 +155,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftNetworkFactory<NdbTypes> for MemNetw
     async fn new_client(&mut self, target: NodeId, _node: &Node) -> Self::Network {
         MemNet {
             router: Arc::clone(&self.router),
+            group: self.group.clone(),
             target,
         }
     }
@@ -135,13 +164,14 @@ impl<P: PageIo + Send + Sync + 'static> RaftNetworkFactory<NdbTypes> for MemNetw
 /// In-process client — dispatches RPCs straight onto the target's handle.
 pub struct MemNet<P: PageIo + Send + Sync + 'static> {
     router: Arc<MemRouter<P>>,
+    group: String,
     target: NodeId,
 }
 
 impl<P: PageIo + Send + Sync + 'static> MemNet<P> {
     async fn raft(&self) -> Result<NdbRaft<P>, RPCError<NdbTypes>> {
         self.router
-            .get(self.target)
+            .get(&self.group, self.target)
             .await
             .ok_or_else(|| Unreachable::<NdbTypes>::from_string("no such in-process node").into())
     }
@@ -181,7 +211,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftNetworkV2<NdbTypes> for MemNet<P> {
     ) -> Result<SnapshotResponse<NdbTypes>, StreamingError<NdbTypes>> {
         let raft = self
             .router
-            .get(self.target)
+            .get(&self.group, self.target)
             .await
             .ok_or_else(|| Unreachable::<NdbTypes>::from_string("no such in-process node"))?;
         tokio::select! {
@@ -197,17 +227,21 @@ impl<P: PageIo + Send + Sync + 'static> RaftNetworkV2<NdbTypes> for MemNet<P> {
 
 // ── TCP transport ─────────────────────────────────────────────────────
 
-/// Client factory that dials `node.addr` per RPC. `self_id` is stamped
-/// into [`Timeout`] errors (openraft wants the caller's own node id).
+/// Client factory that dials `node.addr` per RPC for one raft group.
+/// `self_id` is stamped into [`Timeout`] errors (openraft wants the
+/// caller's own node id); `group` goes into every wire request so the
+/// server's single endpoint can demultiplex by group.
 pub struct TcpNetworkFactory<P: PageIo + Send + Sync + 'static> {
     self_id: NodeId,
+    group: String,
     _p: PhantomData<P>,
 }
 
 impl<P: PageIo + Send + Sync + 'static> TcpNetworkFactory<P> {
-    pub fn new(self_id: NodeId) -> Self {
+    pub fn new(self_id: NodeId, group: &str) -> Self {
         Self {
             self_id,
+            group: group.to_string(),
             _p: PhantomData,
         }
     }
@@ -219,6 +253,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftNetworkFactory<NdbTypes> for TcpNetw
     async fn new_client(&mut self, target: NodeId, node: &Node) -> Self::Network {
         TcpNet {
             self_id: self.self_id,
+            group: self.group.clone(),
             target,
             addr: node.addr.clone(),
         }
@@ -228,6 +263,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftNetworkFactory<NdbTypes> for TcpNetw
 /// One-shot TCP client: dial → request frame → response frame → close.
 pub struct TcpNet {
     self_id: NodeId,
+    group: String,
     target: NodeId,
     addr: String,
 }
@@ -235,13 +271,17 @@ pub struct TcpNet {
 impl TcpNet {
     async fn call(
         &mut self,
-        req: &RaftRequest,
+        kind: RaftRequestKind,
         option: &RPCOption,
         rpc_type: RPCTypes,
     ) -> Result<RaftResponse, RPCError<NdbTypes>> {
+        let req = RaftRequest {
+            group: self.group.clone(),
+            kind,
+        };
         let work = async {
             let mut s = TcpStream::connect(&self.addr).await?;
-            write_frame(&mut s, req).await?;
+            write_frame(&mut s, &req).await?;
             read_frame::<RaftResponse>(&mut s).await
         };
         match tokio::time::timeout(option.hard_ttl(), work).await {
@@ -270,7 +310,11 @@ impl RaftNetworkV2<NdbTypes> for TcpNet {
         option: RPCOption,
     ) -> Result<AppendResult<NdbTypes>, RPCError<NdbTypes>> {
         match self
-            .call(&RaftRequest::Append(rpc), &option, RPCTypes::AppendEntries)
+            .call(
+                RaftRequestKind::Append(rpc),
+                &option,
+                RPCTypes::AppendEntries,
+            )
             .await?
         {
             RaftResponse::Append(Ok(wire)) => Ok(wire.map_err(Into::into)),
@@ -285,7 +329,7 @@ impl RaftNetworkV2<NdbTypes> for TcpNet {
         option: RPCOption,
     ) -> Result<VoteResponse<NdbTypes>, RPCError<NdbTypes>> {
         match self
-            .call(&RaftRequest::Vote(rpc), &option, RPCTypes::Vote)
+            .call(RaftRequestKind::Vote(rpc), &option, RPCTypes::Vote)
             .await?
         {
             RaftResponse::Vote(Ok(resp)) => Ok(resp),
@@ -301,12 +345,12 @@ impl RaftNetworkV2<NdbTypes> for TcpNet {
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<NdbTypes>, StreamingError<NdbTypes>> {
-        let req = RaftRequest::Snapshot {
+        let req = RaftRequestKind::Snapshot {
             vote,
             meta: snapshot.meta,
             data: snapshot.snapshot.into_inner(),
         };
-        let work = self.call(&req, &option, RPCTypes::InstallSnapshot);
+        let work = self.call(req, &option, RPCTypes::InstallSnapshot);
         let resp = tokio::select! {
             res = work => res,
             _ = cancel => return Err(ReplicationClosed::new("cancelled").into()),
@@ -326,20 +370,29 @@ impl RaftNetworkV2<NdbTypes> for TcpNet {
     }
 }
 
-/// Serves one raft node's RPCs on a TCP listener — spawn per group.
+/// Serves a node's RPCs on one TCP endpoint for *every* group it hosts
+/// — the request's `group` resolves the local handle via `groups`
+/// (the same `(group, node)` map the in-process transport uses).
 pub async fn serve_tcp<P: PageIo + Send + Sync + 'static>(
     addr: &str,
-    raft: NdbRaft<P>,
+    self_id: NodeId,
+    groups: Arc<MemRouter<P>>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     loop {
         let (mut socket, _) = listener.accept().await?;
-        let raft = raft.clone();
+        let groups = Arc::clone(&groups);
         tokio::spawn(async move {
             let result = async {
                 let req: RaftRequest = read_frame(&mut socket).await?;
-                match req {
-                    RaftRequest::Append(rpc) => {
+                let Some(raft) = groups.get(&req.group, self_id).await else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("no local raft group {}", req.group),
+                    ));
+                };
+                match req.kind {
+                    RaftRequestKind::Append(rpc) => {
                         let res = raft.append_entries(rpc).await;
                         let body = match res {
                             Ok(r) => Ok(r.map_err(Into::into)),
@@ -347,7 +400,7 @@ pub async fn serve_tcp<P: PageIo + Send + Sync + 'static>(
                         };
                         write_frame(&mut socket, &RaftResponse::Append(body)).await
                     }
-                    RaftRequest::Vote(rpc) => {
+                    RaftRequestKind::Vote(rpc) => {
                         let res = raft.vote(rpc).await;
                         let body = match res {
                             Ok(r) => Ok(r),
@@ -355,7 +408,7 @@ pub async fn serve_tcp<P: PageIo + Send + Sync + 'static>(
                         };
                         write_frame(&mut socket, &RaftResponse::Vote(body)).await
                     }
-                    RaftRequest::Snapshot { vote, meta, data } => {
+                    RaftRequestKind::Snapshot { vote, meta, data } => {
                         let snapshot = Snapshot {
                             meta,
                             snapshot: Cursor::new(data),

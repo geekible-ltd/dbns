@@ -55,12 +55,12 @@ impl<P: PageIo + Send + Sync + 'static> RaftNode<P> {
         let raft = Raft::new(
             node_id,
             config,
-            MemNetworkFactory::new(Arc::clone(&router)),
+            MemNetworkFactory::new(Arc::clone(&router), group),
             log_store.clone(),
             state_machine.clone(),
         )
         .await?;
-        router.register(node_id, raft.clone()).await;
+        router.register(group, node_id, raft.clone()).await;
         Ok(Self {
             raft,
             log_store,
