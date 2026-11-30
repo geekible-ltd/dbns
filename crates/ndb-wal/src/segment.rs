@@ -18,6 +18,12 @@ pub const SEGMENT_EXT: &str = "ndbwal";
 /// Default rotation threshold: 64 MiB.
 pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 
+/// Segment format: records are plaintext.
+pub const FORMAT_PLAINTEXT: u16 = 1;
+/// Segment format: record payloads are AES-256-GCM ciphertext with a
+/// per-record nonce+tag in the frame (spec §17.4, ADR-019).
+pub const FORMAT_ENCRYPTED: u16 = 2;
+
 /// A WAL segment file opened for appending.
 pub struct Segment {
     file: File,
@@ -36,6 +42,15 @@ impl Segment {
     /// Creates a new empty segment (fails if it already exists) and writes
     /// the header.
     pub fn create(dir: &Path, seq: u64) -> ndb_common::Result<Self> {
+        Self::create_v(dir, seq, FORMAT_PLAINTEXT)
+    }
+
+    /// Creates a v2 (encrypted-record) segment.
+    pub fn create_encrypted(dir: &Path, seq: u64) -> ndb_common::Result<Self> {
+        Self::create_v(dir, seq, FORMAT_ENCRYPTED)
+    }
+
+    fn create_v(dir: &Path, seq: u64, version: u16) -> ndb_common::Result<Self> {
         let path = Self::path(dir, seq);
         let mut file = OpenOptions::new()
             .create_new(true)
@@ -45,7 +60,7 @@ impl Segment {
             .map_err(|e| io_err("create wal segment", &path, e))?;
         let mut hdr = [0u8; SEGMENT_HEADER];
         hdr[..4].copy_from_slice(SEGMENT_MAGIC);
-        hdr[4..6].copy_from_slice(&1u16.to_le_bytes()); // format version
+        hdr[4..6].copy_from_slice(&version.to_le_bytes()); // format version
         file.write_all(&hdr)
             .map_err(|e| io_err("write wal segment header", &path, e))?;
         Ok(Segment {
@@ -133,9 +148,9 @@ pub fn list_segments(dir: &Path) -> ndb_common::Result<Vec<(u64, PathBuf)>> {
     Ok(out)
 }
 
-/// Reads the full record-region of a segment (everything after the header),
-/// verifying the magic.
-pub fn read_records_region(path: &Path) -> ndb_common::Result<Vec<u8>> {
+/// Reads a segment: `(format_version, record-region)`. The version
+/// tells the caller whether records are v1 plaintext or v2 encrypted.
+pub fn read_segment(path: &Path) -> ndb_common::Result<(u16, Vec<u8>)> {
     let mut file = File::open(path).map_err(|e| io_err("read wal segment", path, e))?;
     let mut hdr = [0u8; SEGMENT_HEADER];
     file.read_exact(&mut hdr)
@@ -146,10 +161,17 @@ pub fn read_records_region(path: &Path) -> ndb_common::Result<Vec<u8>> {
             path.display()
         )));
     }
+    let version = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)
         .map_err(|e| io_err("read wal segment", path, e))?;
-    Ok(buf)
+    Ok((version, buf))
+}
+
+/// Reads the full record-region of a segment (everything after the header),
+/// verifying the magic.
+pub fn read_records_region(path: &Path) -> ndb_common::Result<Vec<u8>> {
+    Ok(read_segment(path)?.1)
 }
 
 fn io_err(op: &str, path: &Path, e: io::Error) -> Error {

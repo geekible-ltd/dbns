@@ -29,7 +29,7 @@ The spec (§28) pre-allocates this list — add new ADRs beyond ADR-020 as neede
 | ADR-016 | Near-real-time search visibility | proposed |
 | ADR-017 | REST and gRPC interfaces | accepted |
 | ADR-018 | Multi-tenancy and RBAC | accepted (core; enforcement in P10-W2) |
-| ADR-019 | Encryption and key management | proposed |
+| ADR-019 | [Encryption and key management](ADR-019-encryption-at-rest.md) | accepted |
 | ADR-020 | Cross-platform storage abstraction | proposed |
 | ADR-021 | System catalog, collection metadata and index layout | accepted |
 | ADR-022 | Read consistency, distributed snapshots, cross-shard scope | accepted |

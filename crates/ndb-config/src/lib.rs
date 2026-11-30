@@ -195,6 +195,12 @@ pub struct SecurityConfig {
     pub tls_client_ca_path: Option<std::path::PathBuf>,
     #[serde(default = "default_true")]
     pub encryption_at_rest: bool,
+    /// Master key for encryption at rest (§17.4/ADR-019): a file
+    /// containing 32 raw bytes or 64 hex chars, OR the `NDB_MASTER_KEY`
+    /// environment variable when this is unset. The key never lives in
+    /// this config — wrapped DEKs persist in `storage.path/ndb.keys`.
+    #[serde(default)]
+    pub encryption_key_path: Option<std::path::PathBuf>,
     #[serde(default = "default_true")]
     pub audit_enabled: bool,
 }
@@ -411,6 +417,7 @@ impl Default for SecurityConfig {
             tls_key_path: None,
             tls_client_ca_path: None,
             encryption_at_rest: true,
+            encryption_key_path: None,
             audit_enabled: true,
         }
     }
@@ -523,6 +530,9 @@ impl Config {
             }
         } else if self.security.tls_client_ca_path.is_some() {
             problems.push("security.tls_client_ca_path requires tls_enabled".into());
+        }
+        if self.security.encryption_key_path.is_some() && !self.security.encryption_at_rest {
+            problems.push("security.encryption_key_path requires encryption_at_rest".into());
         }
         if self.storage.path.as_os_str().is_empty() {
             problems.push("storage.path must not be empty".into());

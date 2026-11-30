@@ -86,6 +86,7 @@ monitoring:
 security:
   authentication_enabled: false
   tls_enabled: false
+  encryption_at_rest: false
 logging:
   level: warn
   structured: false

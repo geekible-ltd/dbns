@@ -7,6 +7,7 @@ edition.workspace = true
 ndb-common.workspace = true
 ndb-page = { path = "../ndb-page" }
 crc32fast.workspace = true
+ndb-crypto = { path = "../ndb-crypto" }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -34,7 +34,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
         "ndb-server starting"
     );
 
-    let engine = boot_engine(&config)?;
+    let key_bag = load_key_bag(&config)?;
+    let engine = boot_engine(&config, key_bag.as_ref())?;
     let tls = load_tls(&config)?;
 
     // ---- cluster (§4, P9-W9) -----------------------------------------------
@@ -262,8 +263,42 @@ pub async fn run(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Master key → [`KeyBag`] when `security.encryption_at_rest` is on.
+/// The key comes from `security.encryption_key_path` or the
+/// `NDB_MASTER_KEY` env var — never from the config file itself.
+fn load_key_bag(config: &Config) -> Result<Option<ndb_crypto::KeyBag>> {
+    if !config.security.encryption_at_rest {
+        return Ok(None);
+    }
+    let provider: Box<dyn ndb_crypto::KeyProvider> = match &config.security.encryption_key_path {
+        Some(p) => Box::new(ndb_crypto::FileKeyProvider(p.clone())),
+        None => Box::new(ndb_crypto::EnvKeyProvider(
+            ndb_crypto::MASTER_KEY_ENV.into(),
+        )),
+    };
+    let master = provider
+        .master_key()
+        .map_err(|e| Error::Config(format!("encryption key ({}): {e}", provider.describe())))?;
+    // The bag lives inside the data dir — it may not exist yet.
+    std::fs::create_dir_all(&config.storage.path).map_err(Error::Io)?;
+    let bag = ndb_crypto::KeyBag::open_or_create(
+        &config.storage.path.join("ndb.keys"),
+        &master,
+    )
+    .map_err(|e| Error::Config(format!("key bag: {e}")))?;
+    info!(
+        provider = %provider.describe(),
+        kek_fp = %bag.kek_fingerprint(),
+        "encryption at rest enabled (§17.4)"
+    );
+    Ok(Some(bag))
+}
+
 /// Opens (or formats) the data file + WAL and constructs the engine.
-fn boot_engine(config: &Config) -> Result<Arc<ndb_index::Engine<StorageFile>>> {
+fn boot_engine(
+    config: &Config,
+    key_bag: Option<&ndb_crypto::KeyBag>,
+) -> Result<Arc<ndb_index::Engine<StorageFile>>> {
     std::fs::create_dir_all(&config.storage.path).map_err(Error::Io)?;
     let data_path = config.storage.path.join("data.dbns");
     let wal_dir = config.storage.path.join("wal");
@@ -282,21 +317,34 @@ fn boot_engine(config: &Config) -> Result<Arc<ndb_index::Engine<StorageFile>>> {
         wal_segment_size: 0,
     };
 
-    let file = StorageFile::open_or_create(&data_path)?;
+    let file = match key_bag {
+        Some(b) => {
+            StorageFile::open_or_create_protected(&data_path, b.data_cipher(), page_size)?
+        }
+        None => StorageFile::open_or_create(&data_path)?,
+    };
     let fresh = file.file_len()? == 0;
 
     if fresh {
         info!(path = %data_path.display(), "formatting new data file");
         let pm = ndb_page::manager::PageManager::create(file, page_size, 8)?;
         let pool = Arc::new(ndb_buffer::BufferPool::new(pm, pool_bytes));
-        let (wal, _) = ndb_wal::Wal::open(&wal_dir, 64 * 1024 * 1024)?;
+        let (wal, _) = match key_bag {
+            Some(b) => ndb_wal::Wal::open_encrypted(&wal_dir, 64 * 1024 * 1024, b.wal_cipher())?,
+            None => ndb_wal::Wal::open(&wal_dir, 64 * 1024 * 1024)?,
+        };
         let engine = ndb_index::Engine::create(pool, Arc::new(wal), txn_cfg)?;
         info!("engine initialised (fresh)");
         Ok(Arc::new(engine))
     } else {
         info!(path = %data_path.display(), "opening existing data file");
         let mut pm = ndb_page::manager::PageManager::open(file)?;
-        let report = ndb_transaction::recover(&wal_dir, 64 * 1024 * 1024, &mut pm)?;
+        let report = ndb_transaction::recover_with(
+            &wal_dir,
+            64 * 1024 * 1024,
+            &mut pm,
+            key_bag.map(|b| b.wal_cipher()),
+        )?;
         info!(
             redone = report.pages_redone,
             undone = report.pages_undone,
@@ -304,7 +352,10 @@ fn boot_engine(config: &Config) -> Result<Arc<ndb_index::Engine<StorageFile>>> {
             "WAL recovery complete"
         );
         let pool = Arc::new(ndb_buffer::BufferPool::new(pm, pool_bytes));
-        let (wal, _) = ndb_wal::Wal::open(&wal_dir, 64 * 1024 * 1024)?;
+        let (wal, _) = match key_bag {
+            Some(b) => ndb_wal::Wal::open_encrypted(&wal_dir, 64 * 1024 * 1024, b.wal_cipher())?,
+            None => ndb_wal::Wal::open(&wal_dir, 64 * 1024 * 1024)?,
+        };
         let engine = ndb_index::Engine::open(pool, Arc::new(wal), txn_cfg)?;
         info!("engine initialised (recovered)");
         Ok(Arc::new(engine))

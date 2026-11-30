@@ -12,9 +12,13 @@
 //!   checkpoint makes older records obsolete (spec §5.6).
 
 use crate::record::WalRecord;
-use crate::segment::{DEFAULT_SEGMENT_SIZE, Segment, list_segments, read_records_region};
+use crate::segment::{
+    DEFAULT_SEGMENT_SIZE, FORMAT_ENCRYPTED, FORMAT_PLAINTEXT, Segment, list_segments,
+    read_segment,
+};
 
 use ndb_common::error::Error;
+use ndb_crypto::FileCipher;
 use ndb_common::ids::{Lsn, TransactionId};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -44,6 +48,8 @@ pub struct Wal {
     inner: Mutex<Inner>,
     dir: PathBuf,
     segment_size: u64,
+    /// v2 record encryption — `None` writes/reads plaintext frames.
+    cipher: Option<FileCipher>,
 }
 
 struct Inner {
@@ -62,6 +68,25 @@ impl Wal {
     /// crash mid-append) is truncated before appending resumes, and the
     /// surviving records are returned for the caller to replay.
     pub fn open(dir: &Path, segment_size: u64) -> ndb_common::Result<(Self, RecoveredLog)> {
+        Self::open_with(dir, segment_size, None)
+    }
+
+    /// `open` with a record cipher — new segments are v2 (encrypted);
+    /// existing segments are read per their header version, so a WAL
+    /// may legitimately mix v1 and v2 segments.
+    pub fn open_encrypted(
+        dir: &Path,
+        segment_size: u64,
+        cipher: FileCipher,
+    ) -> ndb_common::Result<(Self, RecoveredLog)> {
+        Self::open_with(dir, segment_size, Some(cipher))
+    }
+
+    fn open_with(
+        dir: &Path,
+        segment_size: u64,
+        cipher: Option<FileCipher>,
+    ) -> ndb_common::Result<(Self, RecoveredLog)> {
         std::fs::create_dir_all(dir)
             .map_err(|e| Error::Storage(format!("create wal dir {}: {e}", dir.display())))?;
         let segments = list_segments(dir)?;
@@ -75,10 +100,28 @@ impl Wal {
         let mut torn: Option<(u64, PathBuf, u64)> = None; // (seq, path, valid_len)
 
         for (seq, path) in &segments {
-            let region = read_records_region(path)?;
+            let (version, region) = read_segment(path)?;
             let mut off = 0usize;
             loop {
-                match WalRecord::decode(&region[off..]) {
+                let decoded = match version {
+                    FORMAT_PLAINTEXT => WalRecord::decode(&region[off..]),
+                    FORMAT_ENCRYPTED => match &cipher {
+                        Some(c) => WalRecord::decode_encrypted(&region[off..], c, *seq),
+                        None => {
+                            return Err(Error::Security(format!(
+                                "wal segment {} is encrypted — a cipher is required",
+                                path.display()
+                            )))
+                        }
+                    },
+                    v => {
+                        return Err(Error::Corruption(format!(
+                            "wal segment {} has unsupported version {v}",
+                            path.display()
+                        )))
+                    }
+                };
+                match decoded {
                     Ok(Some((record, lsn, txn, used))) => {
                         if let WalRecord::Checkpoint { lsn: c } = &record {
                             checkpoint_lsn = Some(*c);
@@ -106,12 +149,23 @@ impl Wal {
                 }
             }
             if off < region.len() {
+                // A v2 segment whose FIRST record fails is not a torn
+                // tail — it is undecodable (wrong key or tampered).
+                // Truncating it would silently destroy the log; refuse.
+                if version == FORMAT_ENCRYPTED && off == 0 && !region.is_empty() {
+                    return Err(Error::Security(format!(
+                        "wal segment {}: first record fails to decrypt — wrong key?",
+                        path.display()
+                    )));
+                }
                 torn = Some((*seq, path.clone(), off as u64));
                 break; // ignore any later segments after a torn one
             }
         }
 
         // Re-open the tail segment for appending (or create the first one).
+        // A plaintext tail under an encrypted WAL gets rotated away at
+        // the first append — v2 frames cannot mix into a v1 segment.
         let mut tail = match segments.last() {
             Some((seq, _)) => Segment::open_append(dir, *seq)?,
             None => Segment::create(dir, 1)?,
@@ -130,6 +184,7 @@ impl Wal {
                 durable_lsn: max_lsn, // scanned content is on disk
                 segment_max,
             }),
+            cipher,
             dir: dir.to_path_buf(),
             segment_size: if segment_size == 0 {
                 DEFAULT_SEGMENT_SIZE
@@ -152,8 +207,19 @@ impl Wal {
     pub fn append(&self, txn: TransactionId, record: WalRecord) -> ndb_common::Result<Lsn> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner()) /* poison-recover */;
         let lsn = inner.next_lsn;
-        let bytes = record.encode(Lsn::new(lsn), txn);
-        inner.tail.append(&bytes)?;
+        // Encrypted WAL: v1 tails are rotated before the first v2 frame.
+        if let Some(c) = &self.cipher {
+            let (version, _) = read_segment(&inner.tail.path)?;
+            if version != FORMAT_ENCRYPTED {
+                inner.tail.sync()?;
+                inner.tail = Segment::create_encrypted(&self.dir, inner.tail.seq + 1)?;
+            }
+            let bytes = record.encode_encrypted(Lsn::new(lsn), txn, c, inner.tail.seq)?;
+            inner.tail.append(&bytes)?;
+        } else {
+            let bytes = record.encode(Lsn::new(lsn), txn);
+            inner.tail.append(&bytes)?;
+        }
         inner.next_lsn += 1;
         let tail_seq = inner.tail.seq;
         inner
@@ -164,7 +230,10 @@ impl Wal {
         // Rotate when the tail crosses the segment size.
         if inner.tail.len >= self.segment_size {
             inner.tail.sync()?;
-            inner.tail = Segment::create(&self.dir, inner.tail.seq + 1)?;
+            inner.tail = match &self.cipher {
+                Some(_) => Segment::create_encrypted(&self.dir, inner.tail.seq + 1)?,
+                None => Segment::create(&self.dir, inner.tail.seq + 1)?,
+            };
         }
         Ok(Lsn::new(lsn))
     }
@@ -233,6 +302,7 @@ impl Wal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segment::read_records_region;
     use ndb_common::ids::PageId;
     use tempfile::tempdir;
 
@@ -324,5 +394,59 @@ mod tests {
         wal.flush().unwrap();
         let removed = wal.retire_before(Lsn::new(u64::MAX)).unwrap();
         assert!(removed > 0);
+    }
+    #[test]
+    fn encrypted_wal_roundtrip() {
+        let dir = tempdir().unwrap();
+        let cipher = || {
+            ndb_crypto::FileCipher::new(&ndb_crypto::Dek::generate(), 9)
+        };
+        let dek = ndb_crypto::Dek::generate();
+        let c = ndb_crypto::FileCipher::new(&dek, 9);
+        let t = TransactionId::new(1);
+        {
+            let (wal, rec) =
+                Wal::open_encrypted(dir.path(), 0, c.clone()).unwrap();
+            assert!(rec.records.is_empty());
+            wal.append(t, update(1)).unwrap();
+            wal.append(t, WalRecord::Commit).unwrap();
+            wal.flush().unwrap();
+        }
+        // Plaintext open refuses a v2 segment (fail closed).
+        assert!(matches!(
+            Wal::open(dir.path(), 0),
+            Err(Error::Security(_))
+        ));
+        // Wrong DEK: the first record fails → refused, not truncated.
+        assert!(matches!(
+            Wal::open_encrypted(dir.path(), 0, cipher()),
+            Err(Error::Security(_))
+        ));
+        // Correct key: records roundtrip.
+        let (_, rec) = Wal::open_encrypted(dir.path(), 0, c).unwrap();
+        assert_eq!(rec.records.len(), 2);
+        assert!(matches!(
+            rec.records[0].record,
+            WalRecord::PageUpdate { .. }
+        ));
+    }
+
+    #[test]
+    fn encrypted_wal_rotates_and_recovers() {
+        let dir = tempdir().unwrap();
+        let dek = ndb_crypto::Dek::generate();
+        let c = ndb_crypto::FileCipher::new(&dek, 3);
+        let t = TransactionId::new(1);
+        {
+            // Small segment size forces rotation across v2 segments.
+            let (wal, _) = Wal::open_encrypted(dir.path(), 100, c.clone()).unwrap();
+            for i in 0..10u8 {
+                wal.append(t, update(i)).unwrap();
+            }
+            wal.flush().unwrap();
+        }
+        assert!(list_segments(dir.path()).unwrap().len() > 1);
+        let (_, rec) = Wal::open_encrypted(dir.path(), 0, c).unwrap();
+        assert_eq!(rec.records.len(), 10);
     }
 }

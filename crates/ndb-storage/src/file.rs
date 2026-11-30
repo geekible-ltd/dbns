@@ -6,20 +6,55 @@
 //! on Windows) so concurrent readers don't share a file cursor. This is the
 //! cross-platform storage abstraction recorded in ADR-020.
 
+use crate::crypto::{FileCrypto, tags_path};
+
 use ndb_common::Result;
 use ndb_common::error::Error;
+use ndb_crypto::FileCipher;
 use ndb_page::manager::PageIo;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
-/// A database file with positioned I/O.
+/// A database file with positioned I/O — optionally AES-256-GCM
+/// encrypted at rest (spec §17.4, ADR-019).
 pub struct StorageFile {
     file: File,
+    crypto: Option<FileCrypto>,
 }
 
 impl StorageFile {
-    /// Opens an existing file, or creates it if missing.
+    /// Opens an existing file, or creates it if missing — plaintext
+    /// mode. Fails closed when a `.tags` sidecar exists (the file is
+    /// encrypted — use [`Self::open_or_create_protected`]).
     pub fn open_or_create(path: &Path) -> Result<Self> {
+        if tags_path(path).exists() {
+            return Err(Error::Security(format!(
+                "{} is encrypted at rest — a cipher is required to open it",
+                path.display()
+            )));
+        }
+        Self::open(path)
+    }
+
+    /// Opens under AES-256-GCM: page bodies *and* headers are ciphertext
+    /// on disk; nonce+tag per page live in `<path>.tags` (ADR-019).
+    /// `page_size` formats a fresh sidecar; an existing sidecar's
+    /// recorded size wins.
+    pub fn open_or_create_protected(
+        path: &Path,
+        cipher: FileCipher,
+        page_size: u32,
+    ) -> Result<Self> {
+        let file = Self::open(path)?;
+        let len = file.file_len()?;
+        let crypto = FileCrypto::open_or_create(path, len, cipher, page_size)?;
+        Ok(Self {
+            file: file.file,
+            crypto: Some(crypto),
+        })
+    }
+
+    fn open(path: &Path) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -30,9 +65,13 @@ impl StorageFile {
         Ok(Self::from_file(file))
     }
 
-    /// Wraps an existing `File`.
+    /// Wraps an existing `File` (plaintext — crypto attaches via
+    /// [`Self::open_or_create_protected`]).
     pub fn from_file(file: File) -> Self {
-        Self { file }
+        Self {
+            file,
+            crypto: None,
+        }
     }
 
     /// File length in bytes.
@@ -64,21 +103,31 @@ impl StorageFile {
 
 impl PageIo for StorageFile {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        StorageFile::read_at(self, offset, buf)
+        match &mut self.crypto {
+            Some(c) => c.read_at(&self.file, offset, buf),
+            None => StorageFile::read_at(self, offset, buf),
+        }
     }
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
-        StorageFile::write_at(self, offset, buf)
+        match &mut self.crypto {
+            Some(c) => c.write_at(&self.file, offset, buf),
+            None => StorageFile::write_at(self, offset, buf),
+        }
     }
     fn len(&mut self) -> Result<u64> {
+        // The data file keeps the plaintext page layout — page N is at
+        // N*page_size regardless of encryption.
         StorageFile::file_len(self)
     }
     fn set_len(&mut self, len: u64) -> Result<()> {
         StorageFile::set_file_len(self, len)
     }
     fn sync(&mut self) -> Result<()> {
-        // Explicit inherent call — `self.sync()` would recurse into this
-        // trait method.
-        StorageFile::sync(self)
+        StorageFile::sync(self)?;
+        if let Some(c) = &self.crypto {
+            c.sync()?;
+        }
+        Ok(())
     }
 }
 

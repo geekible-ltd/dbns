@@ -81,6 +81,150 @@ impl WalRecord {
         out
     }
 
+    /// Encrypted frame (segment format v2, spec §17.4/ADR-019):
+    ///
+    /// ```text
+    /// u32 len          — covers everything after this field
+    /// u64 lsn ‖ u64 txn ‖ u8 type      — plaintext (scanner needs it)
+    /// u8[12] nonce ‖ u8[16] tag ‖ u8[] ciphertext
+    /// u32 crc32        — over lsn..=ciphertext (corruption check
+    ///                    happens before the GCM tag is verified)
+    /// ```
+    ///
+    /// AAD binds `seq ‖ lsn ‖ txn ‖ type` — a record cannot be moved
+    /// between segments or renumbered.
+    pub fn encode_encrypted(
+        &self,
+        lsn: Lsn,
+        txn: TransactionId,
+        cipher: &ndb_crypto::FileCipher,
+        seq: u64,
+    ) -> ndb_common::Result<Vec<u8>> {
+        let ty = self.type_tag();
+        let aad = ndb_crypto::wal_aad(seq, lsn.get(), txn.get(), ty);
+        let s = cipher.seal(&aad, &self.payload_bytes())?;
+        const CRYPTO_LEN: usize = ndb_crypto::NONCE_LEN + ndb_crypto::TAG_LEN;
+        let len = (8 + 8 + 1 + CRYPTO_LEN + s.ciphertext.len() + CRC_LEN) as u32;
+        let mut out = Vec::with_capacity(4 + len as usize);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&lsn.get().to_le_bytes());
+        out.extend_from_slice(&txn.get().to_le_bytes());
+        out.push(ty);
+        out.extend_from_slice(&s.nonce);
+        out.extend_from_slice(&s.tag);
+        out.extend_from_slice(&s.ciphertext);
+        let crc = crc32fast::hash(&out[4..]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Decrypts one v2-framed record — mirrors [`Self::decode`]:
+    /// `Ok(None)` = incomplete tail, `Err(Corruption)` = bad CRC or a
+    /// failed GCM tag (tamper — callers treat as end-of-log).
+    pub fn decode_encrypted(
+        buf: &[u8],
+        cipher: &ndb_crypto::FileCipher,
+        seq: u64,
+    ) -> ndb_common::Result<Option<(Self, Lsn, TransactionId, usize)>> {
+        const CRYPTO_LEN: usize = ndb_crypto::NONCE_LEN + ndb_crypto::TAG_LEN;
+        if buf.len() < RECORD_HEADER + CRYPTO_LEN + CRC_LEN {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let total = 4 + len;
+        if buf.len() < total {
+            return Ok(None);
+        }
+        if len < 8 + 8 + 1 + CRYPTO_LEN + CRC_LEN {
+            return Err(Error::Corruption("wal record length underflow".into()));
+        }
+        let frame = &buf[4..total];
+        let (body, crc_bytes) = frame.split_at(frame.len() - CRC_LEN);
+        let stored_crc = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+        if crc32fast::hash(body) != stored_crc {
+            return Err(Error::Corruption("wal record crc mismatch".into()));
+        }
+        let lsn = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        let txn = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let ty = body[16];
+        let nonce: [u8; 12] = body[17..17 + ndb_crypto::NONCE_LEN].try_into().unwrap();
+        let tag: [u8; 16] = body[29..29 + ndb_crypto::TAG_LEN].try_into().unwrap();
+        let ct = &body[17 + CRYPTO_LEN..];
+        let payload = cipher
+            .open(&ndb_crypto::wal_aad(seq, lsn, txn, ty), &nonce, &tag, ct)
+            .map_err(|e| Error::Corruption(format!("wal record {lsn}: {e}")))?;
+        let record = Self::from_parts(ty, &payload)?;
+        Ok(Some((
+            record,
+            Lsn::new(lsn),
+            TransactionId::new(txn),
+            total,
+        )))
+    }
+
+    fn type_tag(&self) -> u8 {
+        match self {
+            WalRecord::PageUpdate { .. } => TYPE_PAGE_UPDATE,
+            WalRecord::Commit => TYPE_COMMIT,
+            WalRecord::Abort => TYPE_ABORT,
+            WalRecord::Checkpoint { .. } => TYPE_CHECKPOINT,
+        }
+    }
+
+    fn payload_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.payload_len());
+        match self {
+            WalRecord::PageUpdate {
+                page_id,
+                before,
+                after,
+            } => {
+                out.extend_from_slice(&page_id.get().to_le_bytes());
+                out.extend_from_slice(&(before.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(after.len() as u32).to_le_bytes());
+                out.extend_from_slice(before);
+                out.extend_from_slice(after);
+            }
+            WalRecord::Commit | WalRecord::Abort => {}
+            WalRecord::Checkpoint { lsn: c } => {
+                out.extend_from_slice(&c.get().to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn from_parts(ty: u8, payload: &[u8]) -> ndb_common::Result<Self> {
+        Ok(match ty {
+            TYPE_PAGE_UPDATE => {
+                if payload.len() < 16 {
+                    return Err(Error::Corruption("wal page update underflow".into()));
+                }
+                let page_id = PageId::new(u64::from_le_bytes(payload[0..8].try_into().unwrap()));
+                let blen = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+                let alen = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+                if payload.len() != 16 + blen + alen {
+                    return Err(Error::Corruption("wal page update length mismatch".into()));
+                }
+                WalRecord::PageUpdate {
+                    page_id,
+                    before: payload[16..16 + blen].to_vec(),
+                    after: payload[16 + blen..].to_vec(),
+                }
+            }
+            TYPE_COMMIT => WalRecord::Commit,
+            TYPE_ABORT => WalRecord::Abort,
+            TYPE_CHECKPOINT => {
+                if payload.len() < 8 {
+                    return Err(Error::Corruption("wal checkpoint underflow".into()));
+                }
+                WalRecord::Checkpoint {
+                    lsn: Lsn::new(u64::from_le_bytes(payload[0..8].try_into().unwrap())),
+                }
+            }
+            t => return Err(Error::Corruption(format!("unknown wal record type {t}"))),
+        })
+    }
+
     fn payload_len(&self) -> usize {
         match self {
             WalRecord::PageUpdate { before, after, .. } => 8 + 4 + 4 + before.len() + after.len(),

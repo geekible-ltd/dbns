@@ -406,8 +406,29 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       across a real multi-node cluster (plumbing tested via
       `PeerClients` units, single-node mTLS e2e only); REST mTLS
       client-cert→principal parity with gRPC.
-- [ ] P10-W4 encryption at rest — AES-256-GCM pages + WAL, envelope
-      keys, rotation, KMS (§17.4, ADR-019)
+- [x] **P10-W4 encryption at rest** (§17.4, ADR-019): AES-256-GCM.
+      `ndb-crypto` — `MasterKey`/`KeyProvider` (env `NDB_MASTER_KEY` or
+      `encryption_key_path` file; KMS plugs the same trait), `KeyBag`
+      (two wrapped DEKs + `file_id` AAD domain, `ndb.keys` 0600,
+      `rewrap` rotation), `FileCipher` seal/open with Zeroizing keys.
+      **Data file**: whole page (header+body) is one ciphertext;
+      nonce+tag per page in `data.dbns.tags` sidecar — page format and
+      file layout untouched; AAD binds `file_id‖page_id`; tag written
+      before the page; tamper → `Corruption`. **WAL**: v2 segment
+      format — per-record payload ciphertext with nonce+tag in the
+      frame, plaintext lsn/txn/type for scanner semantics, CRC before
+      GCM; mixed v1/v2 segments read correctly, undecodable first
+      record refuses (never truncates under a wrong key). Config:
+      `encryption_key_path`; fresh-format only (plaintext file +
+      `encryption_at_rest` → boot error). Tests: KeyBag wrap/unwrap/
+      rotate + wrong-key (3), encrypted page roundtrip + tamper +
+      fail-closed opens (2), encrypted WAL roundtrip + rotation +
+      plaintext/wrong-key refusal (2), e2e `tests/encryption.rs` —
+      real server, marker string absent from data.dbns AND wal, doc
+      survives restart via encrypted WAL replay, wrong master key
+      refuses boot. Follow-up: KMS providers, DEK rotation tooling
+      (re-encrypt via backup/restore), shard-transfer resealing,
+      tag-read batching.
 - [ ] P10-W5 audit logging — tamper-resistant hash-chained records
       for the §17.5 event list
 - [ ] P10-W6 backup/restore — full + incremental + PITR + encrypted

@@ -579,7 +579,22 @@ pub fn recover<P: PageIo>(
     segment_size: u64,
     mgr: &mut PageManager<P>,
 ) -> ndb_common::Result<RecoveryReport> {
-    let (wal, rec) = Wal::open(wal_dir, segment_size)?;
+    recover_with(wal_dir, segment_size, mgr, None)
+}
+
+/// [`recover`] over an encrypted WAL (spec §17.4/ADR-019) — segments
+/// are read per their header version, so plaintext and v2 segments
+/// may coexist.
+pub fn recover_with<P: PageIo>(
+    wal_dir: &Path,
+    segment_size: u64,
+    mgr: &mut PageManager<P>,
+    wal_cipher: Option<ndb_crypto::FileCipher>,
+) -> ndb_common::Result<RecoveryReport> {
+    let (wal, rec) = match wal_cipher {
+        Some(c) => Wal::open_encrypted(wal_dir, segment_size, c)?,
+        None => Wal::open(wal_dir, segment_size)?,
+    };
 
     let mut committed: std::collections::HashSet<u64> = [SYSTEM_TXN.get()].into_iter().collect();
     for r in &rec.records {

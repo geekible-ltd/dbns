@@ -13,5 +13,5 @@ pub mod manager;
 pub mod versioned;
 
 pub use journal::{Journal, SYSTEM_TXN};
-pub use manager::{CATALOG_PAGE, RecoveryReport, Transaction, TxnConfig, TxnManager, recover};
+pub use manager::{CATALOG_PAGE, RecoveryReport, Transaction, TxnConfig, TxnManager, recover, recover_with};
 pub use versioned::{Version, VersionedValue};

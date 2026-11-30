@@ -128,6 +128,7 @@ monitoring:
 security:
   authentication_enabled: {auth}
   tls_enabled: true
+  encryption_at_rest: false
   tls_cert_path: {cert}
   tls_key_path: {key}
 {ca_line}

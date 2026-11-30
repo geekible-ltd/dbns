@@ -23,6 +23,13 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }
 x509-parser = "0.18"
 rcgen = "0.14"
 serde_yaml = "0.9"
+bincode = "1"
+
+# Crypto (Phase 10)
+aes-gcm = "0.10"
+zeroize = "1"
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
 
 # HTTP / API (Phase 8)
 axum = "0.8"
