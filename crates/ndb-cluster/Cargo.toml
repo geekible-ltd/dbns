@@ -1,0 +1,23 @@
+[package]
+name = "ndb-cluster"
+version = "0.1.0"
+edition = "2021"
+description = "Cluster membership, node management and shard placement (spec §4.4, §19)"
+
+[dependencies]
+ndb-common = { path = "../ndb-common" }
+ndb-page = { path = "../ndb-page" }
+ndb-buffer = { path = "../ndb-buffer" }
+ndb-transaction = { path = "../ndb-transaction" }
+ndb-raft = { path = "../ndb-raft" }
+openraft = { version = "0.10.1", features = ["serde"] }
+tokio = { workspace = true, features = ["time"] }
+serde = { workspace = true, features = ["derive"] }
+bincode = "1"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+ndb-index = { path = "../ndb-index" }
+ndb-wal = { path = "../ndb-wal" }
+ndb-storage = { path = "../ndb-storage" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

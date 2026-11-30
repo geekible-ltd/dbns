@@ -9,6 +9,12 @@ architectural decisions. This file is a working summary, not a replacement.
 
 ## Current state
 
+Phase 9 P9-W1+W2 complete — consensus + cluster membership (see
+`docs/progress.md`, ADR-008):
+- `ndb-cluster` — `ClusterMetadata` blob in the meta group's KV (node
+  ids/addrs/state, config_version); `SmCommand::Cas` mutations;
+  bootstrap/join(learner→voter)/leave/mark_down; health = leader
+  heartbeat-ack ages. Full lifecycle test incl. kill + restart.
 Phase 9 P9-W1 complete — consensus substrate (see `docs/progress.md`,
 ADR-008):
 - `ndb-raft` — openraft 0.10 adapter over our persistence: `NdbLogStore`

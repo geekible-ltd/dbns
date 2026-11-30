@@ -50,8 +50,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftNode<P> {
         router: Arc<MemRouter<P>>,
         config: Arc<Config>,
     ) -> Result<Self, openraft::error::Fatal<NdbTypes>> {
-        let log_store =
-            NdbLogStore::open(Arc::clone(&txns), pool, group).map_err(fatal_storage)?;
+        let log_store = NdbLogStore::open(Arc::clone(&txns), pool, group).map_err(fatal_storage)?;
         let state_machine = KvsMachine::open(txns, pool, group).map_err(fatal_storage)?;
         let raft = Raft::new(
             node_id,

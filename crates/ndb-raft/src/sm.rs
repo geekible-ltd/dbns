@@ -187,9 +187,40 @@ impl<P: PageIo + Send + Sync + 'static> RaftStateMachine<NdbTypes> for KvsMachin
                             responder,
                             SmResponse {
                                 last_applied: log_id.index,
+                                applied: true,
                                 previous: prev,
                             },
                         ));
+                    }
+                    openraft::EntryPayload::Normal(SmCommand::Cas {
+                        key,
+                        expected,
+                        value,
+                    }) => {
+                        let mut k = Vec::with_capacity(key.len() + 1);
+                        k.push(KV_PREFIX);
+                        k.extend_from_slice(&key);
+                        let prev = txn.get_in(&self.tree, &k).map_err(io_err)?;
+                        if prev == expected {
+                            txn.insert_in(&self.tree, &k, &value).map_err(io_err)?;
+                            pending_responses.push((
+                                responder,
+                                SmResponse {
+                                    last_applied: log_id.index,
+                                    applied: true,
+                                    previous: prev,
+                                },
+                            ));
+                        } else {
+                            pending_responses.push((
+                                responder,
+                                SmResponse {
+                                    last_applied: log_id.index,
+                                    applied: false,
+                                    previous: prev,
+                                },
+                            ));
+                        }
                     }
                     openraft::EntryPayload::Normal(SmCommand::Delete { key }) => {
                         let mut k = Vec::with_capacity(key.len() + 1);
@@ -203,6 +234,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftStateMachine<NdbTypes> for KvsMachin
                             responder,
                             SmResponse {
                                 last_applied: log_id.index,
+                                applied: true,
                                 previous: prev,
                             },
                         ));
@@ -214,6 +246,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftStateMachine<NdbTypes> for KvsMachin
                                 Some(r),
                                 SmResponse {
                                     last_applied: log_id.index,
+                                    applied: true,
                                     previous: None,
                                 },
                             ));

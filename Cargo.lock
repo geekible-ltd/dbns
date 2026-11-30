@@ -1245,6 +1245,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndb-cluster"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "ndb-buffer",
+ "ndb-common",
+ "ndb-index",
+ "ndb-page",
+ "ndb-raft",
+ "ndb-storage",
+ "ndb-transaction",
+ "ndb-wal",
+ "openraft",
+ "serde",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ndb-common"
 version = "0.1.0"
 dependencies = [

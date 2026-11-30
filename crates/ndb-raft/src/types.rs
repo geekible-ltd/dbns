@@ -22,6 +22,15 @@ pub enum SmCommand {
     Put { key: Vec<u8>, value: Vec<u8> },
     /// Remove `key` from the replicated state machine.
     Delete { key: Vec<u8> },
+    /// Compare-and-swap: set `key` to `value` only if its current value
+    /// equals `expected` (`None` = key must be absent). Atomic metadata
+    /// mutations (cluster membership, shard placement) run through CAS so
+    /// two racing admins can't overwrite each other's edits.
+    Cas {
+        key: Vec<u8>,
+        expected: Option<Vec<u8>>,
+        value: Vec<u8>,
+    },
 }
 
 impl fmt::Display for SmCommand {
@@ -29,6 +38,7 @@ impl fmt::Display for SmCommand {
         match self {
             Self::Put { key, .. } => write!(f, "put({})", String::from_utf8_lossy(key)),
             Self::Delete { key } => write!(f, "del({})", String::from_utf8_lossy(key)),
+            Self::Cas { key, .. } => write!(f, "cas({})", String::from_utf8_lossy(key)),
         }
     }
 }
@@ -38,7 +48,12 @@ impl fmt::Display for SmCommand {
 pub struct SmResponse {
     /// Log index the entry was applied at.
     pub last_applied: u64,
-    /// The key's previous value (for `Put`/`Delete`), if any.
+    /// False when a `Cas` precondition mismatched — the entry is consumed
+    /// (the log position still advances) but the store is untouched and
+    /// the caller should retry with fresh state.
+    pub applied: bool,
+    /// The key's value at apply time — the overwritten value on success,
+    /// the conflicting current value on a failed CAS.
     pub previous: Option<Vec<u8>>,
 }
 

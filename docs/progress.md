@@ -195,10 +195,16 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       per-group bootstrap. Tests: 3-node election + replication over both
       transports, crash→checkpoint→WAL-recovery→rejoin. ADR-008.
       Replicating cluster metadata itself lands in P9-W2.
-- [ ] **P9-W2 Cluster metadata + membership** (§4.4): ClusterMetadata state
-      machine (cluster id, node ids/addresses, health, shard membership,
-      leaders, replica placement, config + metadata versions); node
-      bootstrap/join/leave; health heartbeats; restart recovery
+- [x] **P9-W2 Cluster metadata + membership** (§4.4): `ndb-cluster` —
+      versioned `ClusterMetadata` blob (cluster id, `NodeInfo`{addr,
+      rest/grpc, state, joined_at}, `config_version`) in the meta group's
+      KV; `SmCommand::Cas` in `ndb-raft` for atomic optimistic mutations;
+      `Cluster` API — bootstrap_mem/join_mem/rejoin_mem, `add_member`
+      (Joining → learner → voter → Active), `remove_member`
+      (Leaving → RemoveVoters+RemoveNodes → drop), `mark_down`, health
+      derived from leader heartbeat-ack metrics. Test: full 3-node
+      lifecycle incl. kill→fence→remove and crash→restart rejoin.
+      Shard membership/placement fields land in P9-W3.
 - [ ] **P9-W3 Virtual shard model** (§4.3): consistent-hash vshard map
       (256 default, configurable), hash/range/tenant partitioners,
       placement vshard→replica-set, per-shard Raft groups + leader tracking
