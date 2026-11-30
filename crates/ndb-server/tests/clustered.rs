@@ -85,6 +85,7 @@ monitoring:
   metrics_port: {metrics}
 security:
   authentication_enabled: false
+  tls_enabled: false
 logging:
   level: warn
   structured: false

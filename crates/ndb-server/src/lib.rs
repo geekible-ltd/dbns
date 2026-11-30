@@ -7,8 +7,10 @@
 
 pub mod telemetry;
 
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use ndb_common::Result;
@@ -33,6 +35,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     );
 
     let engine = boot_engine(&config)?;
+    let tls = load_tls(&config)?;
 
     // ---- cluster (§4, P9-W9) -----------------------------------------------
     // `cluster.enabled` boots the raft meta group over TCP, joins via
@@ -69,6 +72,14 @@ pub async fn run(config_path: &Path) -> Result<()> {
             seeds: config.cluster.seeds.clone(),
             vshard_count: config.cluster.virtual_shards,
             replication_factor: config.cluster.replication_factor as u8,
+            peer_tls: tls.as_ref().map(|t| ndb_cluster::PeerTls {
+                // Validated: cluster.enabled + tls requires tls_client_ca.
+                ca_pem: t
+                    .client_ca_pem
+                    .clone()
+                    .expect("client_ca required when clustered + TLS"),
+                identity_pem: Some((t.cert_pem.clone(), t.key_pem.clone())),
+            }),
         };
         let sc = ndb_cluster::ServerCluster::boot(Arc::clone(&engine), boot, raft_cfg).await?;
         info!(node_id, seeds = ?config.cluster.seeds, "cluster enabled — raft meta group + shard watcher live");
@@ -113,9 +124,14 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let mut state = ndb_rest::AppState::new(Arc::clone(&engine));
     state.security = security.clone();
     state.cluster = server_cluster.clone();
-    // The stress runner dials the gRPC listener on loopback.
+    // The stress runner dials the gRPC listener on loopback. Under TLS
+    // it verifies the server cert against the client-CA trust root
+    // (one-CA-per-cluster convention); without a client CA the dial
+    // fails verification rather than silently downgrading.
+    let scheme = if tls.is_some() { "https" } else { "http" };
     *state.grpc_target.lock().unwrap() =
-        Some(format!("http://127.0.0.1:{}", config.node.grpc_port));
+        Some(format!("{scheme}://127.0.0.1:{}", config.node.grpc_port));
+    *state.grpc_ca.lock().unwrap() = tls.as_ref().and_then(|t| t.client_ca_pem.clone());
     *state.config.lock().unwrap() = Some(serde_yaml::to_value(serde_json::json!({
         "node": {"id": config.node.id, "listen": config.node.listen_address.to_string(),
                  "rest_port": config.node.rest_port, "grpc_port": config.node.grpc_port},
@@ -142,11 +158,25 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let rest_addr = SocketAddr::new(config.node.listen_address, config.node.rest_port);
     let grpc_addr = SocketAddr::new(config.node.listen_address, config.node.grpc_port);
 
-    let rest_listener = tokio::net::TcpListener::bind(rest_addr)
-        .await
-        .map_err(Error::Io)?;
-    info!(%rest_addr, "REST API listening (/api/v1)");
-    info!(%grpc_addr, "gRPC API listening");
+    let rest_serve: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match &tls {
+        Some(t) => {
+            let cfg = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(
+                rustls_server_config(t)?,
+            ));
+            info!(%rest_addr, "REST API listening (/api/v1, TLS 1.3)");
+            Box::pin(
+                axum_server::bind_rustls(rest_addr, cfg).serve(rest_app.into_make_service()),
+            )
+        }
+        None => {
+            let l = tokio::net::TcpListener::bind(rest_addr)
+                .await
+                .map_err(Error::Io)?;
+            info!(%rest_addr, "REST API listening (/api/v1)");
+            Box::pin(axum::serve(l, rest_app).into_future())
+        }
+    };
+    info!(%grpc_addr, "gRPC API listening{}", if tls.is_some() { " (TLS 1.3)" } else { "" });
 
     // ---- checkpoint task ----------------------------------------------------
     let ck_engine = Arc::clone(&app_state.engine);
@@ -171,7 +201,20 @@ pub async fn run(config_path: &Path) -> Result<()> {
         search_service_server::SearchServiceServer as Search,
         transaction_service_server::TransactionServiceServer as Txn,
     };
-    let grpc_server = tonic::transport::Server::builder()
+    let mut grpc_builder = tonic::transport::Server::builder();
+    if let Some(t) = &tls {
+        let mut tc = tonic::transport::ServerTlsConfig::new()
+            .identity(tonic::transport::Identity::from_pem(&t.cert_pem, &t.key_pem));
+        if let Some(ca) = &t.client_ca_pem {
+            // mTLS: clients must present a cert signed by this CA;
+            // the CN hook in `Authz` maps it to a user principal.
+            tc = tc.client_ca_root(tonic::transport::Certificate::from_pem(ca));
+        }
+        grpc_builder = grpc_builder
+            .tls_config(tc)
+            .map_err(|e| Error::Config(format!("gRPC TLS: {e}")))?;
+    }
+    let grpc_server = grpc_builder
         .add_service(Db::with_interceptor(svc.database, authz.clone()))
         .add_service(Coll::with_interceptor(svc.collection, authz.clone()))
         .add_service(Doc::with_interceptor(svc.document, authz.clone()))
@@ -194,7 +237,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     };
 
     tokio::select! {
-        r = axum::serve(rest_listener, rest_app) => {
+        r = rest_serve => {
             if let Err(e) = r { warn!(error = %e, "REST server exited"); }
         }
         r = grpc_server => {
@@ -266,4 +309,84 @@ fn boot_engine(config: &Config) -> Result<Arc<ndb_index::Engine<StorageFile>>> {
         info!("engine initialised (recovered)");
         Ok(Arc::new(engine))
     }
+}
+
+/// PEM material for `security.tls_*` (§16.4/§17.4). One cert/key pair
+/// serves both listeners; `client_ca_pem` enables mTLS and anchors
+/// cluster peer trust.
+struct TlsMaterial {
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    client_ca_pem: Option<Vec<u8>>,
+}
+
+fn load_tls(config: &Config) -> Result<Option<TlsMaterial>> {
+    if !config.security.tls_enabled {
+        return Ok(None);
+    }
+    // Both ring and aws-lc-rs are in the dep tree, so rustls cannot
+    // auto-select a provider — tonic's `ServerTlsConfig` calls
+    // `ServerConfig::builder()` internally and would panic.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let read = |p: &Option<PathBuf>, name: &str| -> Result<Vec<u8>> {
+        let p = p
+            .as_ref()
+            .ok_or_else(|| Error::Config(format!("security.{name} required when tls_enabled")))?;
+        std::fs::read(p).map_err(|e| Error::Config(format!("security.{name}: {e}")))
+    };
+    let material = TlsMaterial {
+        cert_pem: read(&config.security.tls_cert_path, "tls_cert_path")?,
+        key_pem: read(&config.security.tls_key_path, "tls_key_path")?,
+        client_ca_pem: config
+            .security
+            .tls_client_ca_path
+            .as_ref()
+            .map(std::fs::read)
+            .transpose()
+            .map_err(|e| Error::Config(format!("security.tls_client_ca_path: {e}")))?,
+    };
+    Ok(Some(material))
+}
+
+/// TLS 1.3-only `rustls::ServerConfig` for the REST listener — optional
+/// `WebPkiClientVerifier` when a client CA is configured (mTLS).
+fn rustls_server_config(t: &TlsMaterial) -> Result<rustls::ServerConfig> {
+    let certs = rustls_pemfile::certs(&mut t.cert_pem.as_slice())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Error::Config(format!("TLS cert PEM: {e}")))?;
+    if certs.is_empty() {
+        return Err(Error::Config("TLS cert file contains no certificates".into()));
+    }
+    let key = rustls_pemfile::private_key(&mut t.key_pem.as_slice())
+        .map_err(|e| Error::Config(format!("TLS key PEM: {e}")))?
+        .ok_or_else(|| Error::Config("TLS key file contains no private key".into()))?;
+    // Explicit provider — both ring and aws-lc-rs are in the dep tree,
+    // so `builder()` would panic on provider ambiguity.
+    let builder = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|e| Error::Config(format!("TLS versions: {e}")))?;
+    let cfg = match &t.client_ca_pem {
+        Some(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in rustls_pemfile::certs(&mut ca.as_slice()) {
+                let c = c.map_err(|e| Error::Config(format!("client CA PEM: {e}")))?;
+                roots
+                    .add(c)
+                    .map_err(|e| Error::Config(format!("client CA: {e}")))?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder(roots.into())
+                .build()
+                .map_err(|e| Error::Config(format!("client verifier: {e}")))?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+        }
+        None => builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key),
+    }
+    .map_err(|e| Error::Config(format!("TLS identity: {e}")))?;
+    Ok(cfg)
 }

@@ -39,6 +39,8 @@ pub struct AppState<P: PageIo + Send + Sync + 'static> {
     /// set by `ndb-server` at boot — the stress panel drives the real gRPC
     /// listener so timings include transport + prost codec.
     pub grpc_target: Mutex<Option<String>>,
+    /// CA PEM for the stress runner's TLS dial (server cert trust root).
+    pub grpc_ca: Mutex<Option<Vec<u8>>>,
     /// At most one stress run at a time.
     pub stress: Mutex<Option<Arc<ndb_stress::StressHandle>>>,
     /// Cluster serving facade — `Some` when `cluster.enabled` (P9-W9).
@@ -55,6 +57,7 @@ impl<P: PageIo + Send + Sync + 'static> AppState<P> {
             config: Mutex::new(None),
             started: std::time::Instant::now(),
             grpc_target: Mutex::new(None),
+            grpc_ca: Mutex::new(None),
             stress: Mutex::new(None),
             cluster: None,
         }
@@ -1478,7 +1481,7 @@ async fn stress_start<P: PageIo + Send + Sync + 'static>(
         .unwrap()
         .clone()
         .ok_or_else(|| ApiError(Error::InvalidInput("gRPC target not configured".into())))?;
-    let h = ndb_stress::start(cfg, target);
+    let h = ndb_stress::start(cfg, target, st.grpc_ca.lock().unwrap().clone());
     let snap = h.snapshot();
     *st.stress.lock().unwrap() = Some(h);
     Ok(Json(snap))

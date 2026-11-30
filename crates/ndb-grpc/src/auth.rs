@@ -45,18 +45,49 @@ impl<P: PageIo + Send + Sync + 'static> Interceptor for Authz<P> {
             req.extensions_mut().insert(open_principal());
             return Ok(req);
         };
+        // Credential order: explicit bearer token, then the TLS
+        // client-cert CN (mTLS identity, §17.4).
         let token = req
             .metadata()
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or_else(|| Status::unauthenticated("missing bearer token"))?;
-        let p = sec
-            .authenticate_bearer(&self.0.engine, token)
-            .map_err(|e| Status::internal(format!("auth: {e}")))?
-            .ok_or_else(|| Status::unauthenticated("invalid token"))?;
+            .map(str::to_string);
+        let p = match token {
+            Some(t) => sec
+                .authenticate_bearer(&self.0.engine, &t)
+                .map_err(|e| Status::internal(format!("auth: {e}")))?
+                .ok_or_else(|| Status::unauthenticated("invalid token"))?,
+            None => self
+                .principal_from_client_cert(&req)
+                .ok_or_else(|| Status::unauthenticated("no credential"))?,
+        };
         req.extensions_mut().insert(p);
         Ok(req)
+    }
+}
+
+impl<P: PageIo + Send + Sync + 'static> Authz<P> {
+    /// Leaf client-cert CN → user record → principal (mTLS hook).
+    /// `None` when the connection presents no usable cert or the CN
+    /// names no active user — certificate auth never fails open.
+    fn principal_from_client_cert(&self, req: &Request<()>) -> Option<Principal> {
+        let leaf = req.peer_certs()?.first()?.clone();
+        let (_, cert) = x509_parser::parse_x509_certificate(&leaf).ok()?;
+        let cn = cert
+            .subject()
+            .iter_common_name()
+            .next()
+            .and_then(|a| a.as_str().ok())?
+            .to_string();
+        let dir = Directory::new(&self.0.engine);
+        let txn = dir.read_txn().ok()?;
+        let u = dir.get_user(&txn, &cn).ok()??;
+        (u.state == ndb_security::RecordState::Active).then_some(Principal {
+            name: u.name,
+            tenant: u.tenant,
+            roles: u.roles,
+        })
     }
 }
 

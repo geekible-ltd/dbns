@@ -182,6 +182,17 @@ pub struct SecurityConfig {
     pub authentication_enabled: bool,
     #[serde(default = "default_true")]
     pub tls_enabled: bool,
+    /// PEM files for TLS termination (§16.4/§17.4) — required when
+    /// `tls_enabled`. One cert/key serves both listeners.
+    #[serde(default)]
+    pub tls_cert_path: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub tls_key_path: Option<std::path::PathBuf>,
+    /// Client-certificate CA for mTLS — when set, every client (REST,
+    /// gRPC, and cluster-internal peers) must present a cert signed by
+    /// it. Also the trust root this node verifies peers against.
+    #[serde(default)]
+    pub tls_client_ca_path: Option<std::path::PathBuf>,
     #[serde(default = "default_true")]
     pub encryption_at_rest: bool,
     #[serde(default = "default_true")]
@@ -396,6 +407,9 @@ impl Default for SecurityConfig {
         Self {
             authentication_enabled: true,
             tls_enabled: true,
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_client_ca_path: None,
             encryption_at_rest: true,
             audit_enabled: true,
         }
@@ -486,6 +500,29 @@ impl Config {
             if self.cluster.seeds.iter().any(|s| s.trim().is_empty()) {
                 problems.push("cluster.seeds must not contain empty addresses".into());
             }
+        }
+        if self.security.tls_enabled {
+            if self.security.tls_cert_path.is_none() {
+                problems.push(
+                    "security.tls_cert_path is required when tls_enabled".into(),
+                );
+            }
+            if self.security.tls_key_path.is_none() {
+                problems.push(
+                    "security.tls_key_path is required when tls_enabled".into(),
+                );
+            }
+            // Peer gRPC channels verify against this root — without it
+            // cluster-internal RPCs can't trust self-signed certs.
+            if self.cluster.enabled && self.security.tls_client_ca_path.is_none() {
+                problems.push(
+                    "security.tls_client_ca_path is required when cluster.enabled \
+                     and tls_enabled (peer trust root)"
+                        .into(),
+                );
+            }
+        } else if self.security.tls_client_ca_path.is_some() {
+            problems.push("security.tls_client_ca_path requires tls_enabled".into());
         }
         if self.storage.path.as_os_str().is_empty() {
             problems.push("storage.path must not be empty".into());
@@ -601,6 +638,8 @@ vector:
 security:
   authentication_enabled: true
   tls_enabled: true
+  tls_cert_path: /etc/ndb/server.crt
+  tls_key_path: /etc/ndb/server.key
   encryption_at_rest: true
   audit_enabled: true
 logging:
@@ -623,7 +662,11 @@ monitoring:
 
     #[test]
     fn minimal_config_uses_defaults() {
-        let cfg = Config::from_yaml("node:\n  id: n1\nstorage:\n  path: ./data\n").unwrap();
+        // tls_enabled defaults on and demands cert paths — devs opt out.
+        let cfg = Config::from_yaml(
+            "node:\n  id: n1\nstorage:\n  path: ./data\nsecurity:\n  tls_enabled: false\n",
+        )
+        .unwrap();
         assert_eq!(cfg.cluster.replication_factor, 3);
         assert_eq!(cfg.search.default_limit, 20);
     }
@@ -637,7 +680,9 @@ monitoring:
 
     #[test]
     fn aggregates_validation_errors() {
-        let err = Config::from_yaml("node:\n  id: ''\nstorage:\n  path: ''\n  page_size: 12345\n")
+        let err = Config::from_yaml(
+            "node:\n  id: ''\nstorage:\n  path: ''\n  page_size: 12345\nsecurity:\n  tls_enabled: false\n",
+        )
             .unwrap_err()
             .to_string();
         assert!(err.contains("node.id"));

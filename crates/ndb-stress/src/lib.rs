@@ -285,6 +285,8 @@ pub enum Phase {
 pub struct StressHandle {
     pub config: StressConfig,
     pub target: String,
+    /// CA PEM verifying the server's TLS cert — `None` = plaintext dial.
+    pub ca_pem: Option<Vec<u8>>,
     started: Instant,
     stats: [OpStats; N_OPS],
     phase: std::sync::Mutex<Phase>,
@@ -361,7 +363,7 @@ const WORDS: &[&str] = &[
 /// Starts a stress run against `target` (e.g. `http://127.0.0.1:9090`).
 /// Seeds via gRPC, then spawns `workers` tasks until the deadline or
 /// [`StressHandle::stop`]. Returns the shared handle immediately.
-pub fn start(config: StressConfig, target: String) -> Arc<StressHandle> {
+pub fn start(config: StressConfig, target: String, ca_pem: Option<Vec<u8>>) -> Arc<StressHandle> {
     let h = Arc::new(StressHandle {
         stats: Default::default(),
         phase: std::sync::Mutex::new(Phase::Connecting),
@@ -372,6 +374,7 @@ pub fn start(config: StressConfig, target: String) -> Arc<StressHandle> {
         last_error: std::sync::Mutex::new(None),
         started: Instant::now(),
         target,
+        ca_pem,
         config,
     });
     let hh = Arc::clone(&h);
@@ -385,8 +388,17 @@ pub fn start(config: StressConfig, target: String) -> Arc<StressHandle> {
 }
 
 async fn supervise(h: Arc<StressHandle>) -> Result<(), String> {
-    let channel = tonic::transport::Channel::from_shared(h.target.clone())
-        .map_err(|e| format!("bad gRPC target: {e}"))?
+    let mut endpoint = tonic::transport::Channel::from_shared(h.target.clone())
+        .map_err(|e| format!("bad gRPC target: {e}"))?;
+    if let Some(ca) = &h.ca_pem {
+        endpoint = endpoint
+            .tls_config(
+                tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(ca)),
+            )
+            .map_err(|e| format!("gRPC TLS config: {e}"))?;
+    }
+    let channel = endpoint
         .connect()
         .await
         .map_err(|e| format!("gRPC connect {}: {e}", h.target))?;

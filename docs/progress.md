@@ -380,7 +380,32 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       `create_database` tenant field, session replication across
       nodes (sessions are node-local), login rate-limiting, tenant
       resource-limit enforcement.
-- [ ] P10-W3 TLS 1.3 both listeners + mTLS hooks (§16.4, §17.4)
+- [x] **P10-W3 TLS 1.3 both listeners + mTLS** (§16.4, §17.4):
+      `security.tls_{enabled,cert_path,key_path,client_ca_path}` config
+      + validation (paths required when enabled; client CA required
+      when `cluster.enabled` too — it anchors peer trust). `ndb-server`
+      loads PEM material once: REST serves via `axum-server` rustls
+      (`ServerConfig` — TLS 1.3 only, `WebPkiClientVerifier` when a
+      client CA is set); gRPC via `ServerTlsConfig` (identity +
+      `client_ca_root`). **mTLS identity**: `Authz` falls back to the
+      leaf client-cert CN → `Directory` user lookup → principal when
+      no bearer token is sent — cert auth never fails open
+      (unknown/suspended CN → unauthenticated). **Cluster peers**:
+      `PeerTls{ca_pem,identity_pem}` on `ClusterBoot` → `PeerClients`
+      dials `https://` with `ClientTlsConfig` (one-CA convention: the
+      client CA is the trust root for peer server certs *and* signs
+      the identities peers present). Stress runner dials `https://`
+      + the same CA when TLS is on. Process crypto provider pinned to
+      ring (`install_default`) — both ring/aws-lc-rs in the tree made
+      rustls' `builder()` panic. Tests: 2 e2e (`tests/tls.rs`) —
+      rcgen CA/certs, real processes: HTTPS REST + TLS gRPC serve,
+      plaintext refused on both; mTLS refuses certless clients at the
+      handshake and authenticates CN=`mtls_user` without a bearer.
+      `ndb.yaml` documents the fields (dev default off).
+      Follow-up: cert reload/rotation without restart; peer-TLS e2e
+      across a real multi-node cluster (plumbing tested via
+      `PeerClients` units, single-node mTLS e2e only); REST mTLS
+      client-cert→principal parity with gRPC.
 - [ ] P10-W4 encryption at rest — AES-256-GCM pages + WAL, envelope
       keys, rotation, KMS (§17.4, ADR-019)
 - [ ] P10-W5 audit logging — tamper-resistant hash-chained records

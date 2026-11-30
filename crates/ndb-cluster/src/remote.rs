@@ -29,6 +29,7 @@ use tonic::transport::Channel;
 
 use crate::coord::PeerRead;
 use crate::shard::{shard_group, ShardingSpec};
+use crate::server::PeerTls;
 
 /// Sentinel: the peer's transport failed — distinct from a real op
 /// error so the coordinator can try the next replica instead of
@@ -46,6 +47,9 @@ pub(crate) fn is_unreachable(e: &Error) -> bool {
 /// path's leader forwarding.
 pub struct PeerClients {
     self_id: NodeId,
+    /// `Some` when the public listeners run TLS — peer channels verify
+    /// against this CA and present this identity when mTLS is on.
+    tls: Option<PeerTls>,
     channels: Mutex<HashMap<String, Channel>>,
 }
 
@@ -53,6 +57,18 @@ impl PeerClients {
     pub fn new(self_id: NodeId) -> Self {
         Self {
             self_id,
+            tls: None,
+            channels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// TLS peer transport — `ca` verifies peer certs, `identity`
+    /// (this node's cert+key) is presented when the peer demands
+    /// client certs (mTLS).
+    pub fn new_tls(self_id: NodeId, tls: PeerTls) -> Self {
+        Self {
+            self_id,
+            tls: Some(tls),
             channels: Mutex::new(HashMap::new()),
         }
     }
@@ -62,8 +78,22 @@ impl PeerClients {
         if let Some(c) = self.channels.lock().unwrap().get(grpc_addr) {
             return Ok(c.clone());
         }
-        let c = Channel::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|e| unreachable(self.self_id, e))?
+        let endpoint = match &self.tls {
+            Some(t) => {
+                let mut cfg = tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(&t.ca_pem));
+                if let Some((cert, key)) = &t.identity_pem {
+                    cfg = cfg.identity(tonic::transport::Identity::from_pem(cert, key));
+                }
+                Channel::from_shared(format!("https://{grpc_addr}"))
+                    .map_err(|e| unreachable(self.self_id, e))?
+                    .tls_config(cfg)
+                    .map_err(|e| unreachable(self.self_id, e))?
+            }
+            None => Channel::from_shared(format!("http://{grpc_addr}"))
+                .map_err(|e| unreachable(self.self_id, e))?,
+        };
+        let c = endpoint
             .connect()
             .await
             .map_err(|e| unreachable(self.self_id, e))?;

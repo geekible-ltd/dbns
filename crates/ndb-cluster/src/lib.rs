@@ -39,7 +39,7 @@ pub mod transfer;
 pub use coord::{ShardPeer, ShardReader};
 pub use transfer::{ShardMover, TransferPhase, TransferRecord};
 
-pub use server::{ClusterBoot, InternalSvc, ServerCluster};
+pub use server::{ClusterBoot, InternalSvc, PeerTls, ServerCluster};
 pub use shard::{place_vshards, shard_group, Partitioner, ShardGroups, ShardWriter, ShardingSpec};
 
 /// Raft group name + SM key for the cluster-metadata blob.

@@ -18,6 +18,9 @@ ndb-rest = { path = "../ndb-rest" }
 ndb-grpc = { path = "../ndb-grpc" }
 ndb-cluster = { path = "../ndb-cluster" }
 axum.workspace = true
+axum-server.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
 tonic.workspace = true
 openraft = { version = "0.10.1", features = ["serde"] }
 tokio.workspace = true
@@ -36,3 +39,4 @@ path = "src/main.rs"
 [dev-dependencies]
 reqwest.workspace = true
 tempfile.workspace = true
+rcgen.workspace = true

@@ -44,6 +44,17 @@ fn err(e: impl std::fmt::Display) -> Error {
 }
 
 /// What a node needs to join the serving path (from `ndb-config`).
+/// TLS material peers use to reach this node's gRPC listener —
+/// mirrors `security.tls_*` (§16.4). `None` = plaintext (dev).
+#[derive(Clone)]
+pub struct PeerTls {
+    /// CA PEM verifying peer certs — and, when mTLS is on, signing
+    /// the client certs peers must present.
+    pub ca_pem: Vec<u8>,
+    /// This node's cert+key PEM — presented as the client identity.
+    pub identity_pem: Option<(Vec<u8>, Vec<u8>)>,
+}
+
 pub struct ClusterBoot {
     pub node_id: NodeId,
     /// This node's raft TCP listen/dial address (`host:port`).
@@ -58,6 +69,8 @@ pub struct ClusterBoot {
     pub seeds: Vec<String>,
     pub vshard_count: u32,
     pub replication_factor: u8,
+    /// Peer transport TLS — `None` = plaintext.
+    pub peer_tls: Option<PeerTls>,
 }
 
 enum WriteFail {
@@ -142,7 +155,10 @@ impl<P: PageIo + Send + Sync + 'static> ServerCluster<P> {
             cluster: Arc::new(cluster),
             shards,
             engine,
-            clients: Arc::new(PeerClients::new(boot.node_id)),
+            clients: Arc::new(match boot.peer_tls.clone() {
+                Some(t) => PeerClients::new_tls(boot.node_id, t),
+                None => PeerClients::new(boot.node_id),
+            }),
             boot,
             watcher: Mutex::new(None),
         });
