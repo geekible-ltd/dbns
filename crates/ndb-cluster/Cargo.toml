@@ -12,6 +12,10 @@ ndb-transaction = { path = "../ndb-transaction" }
 ndb-raft = { path = "../ndb-raft" }
 ndb-document = { path = "../ndb-document" }
 ndb-index = { path = "../ndb-index" }
+ndb-aggregation = { path = "../ndb-aggregation" }
+ndb-query-ast = { path = "../ndb-query-ast" }
+ndb-query-parser = { path = "../ndb-query-parser" }
+ndb-query-executor = { path = "../ndb-query-executor" }
 openraft = { version = "0.10.1", features = ["serde"] }
 tokio = { workspace = true, features = ["time"] }
 serde = { workspace = true, features = ["derive"] }

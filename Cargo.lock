@@ -1249,11 +1249,15 @@ name = "ndb-cluster"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "ndb-aggregation",
  "ndb-buffer",
  "ndb-common",
  "ndb-document",
  "ndb-index",
  "ndb-page",
+ "ndb-query-ast",
+ "ndb-query-executor",
+ "ndb-query-parser",
  "ndb-raft",
  "ndb-storage",
  "ndb-transaction",

@@ -137,6 +137,17 @@ impl<P: PageIo> KvsMachine<P> {
         txn.get_in(&self.tree, &k)
     }
 
+    /// The last applied log index on this replica — read-path freshness
+    /// metadata (§14): a caller comparing `applied_index` across
+    /// replicas can tell how stale a local read is.
+    pub fn applied_index(&self) -> ndb_common::Result<Option<u64>> {
+        let txn = self.txns.begin()?;
+        let a = self
+            .read_applied(&txn)
+            .map_err(|e| ndb_common::Error::Internal(e.to_string()))?;
+        Ok(a.last_applied.map(|l| l.index))
+    }
+
     /// The machine's current `k*` map — snapshot source + test assertions.
     pub fn kv_pairs(&self) -> ndb_common::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let txn = self.txns.begin()?;

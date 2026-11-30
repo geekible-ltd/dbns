@@ -9,6 +9,12 @@ architectural decisions. This file is a working summary, not a replacement.
 
 ## Current state
 
+Phase 9 P9-W1–W5 complete — consensus, membership, shard model,
+replicated writes, scatter–gather reads (see `docs/progress.md`,
+ADR-008, ADR-009):
+- `ndb-cluster::coord` `ShardReader` — tagged-id `get` (leader-
+  preferred), per-vshard `QueryEngine::find` scatter + global
+  sort/skip/limit merge, `freshness` = per-replica applied log index.
 Phase 9 P9-W1–W4 complete — consensus, membership, shard model,
 replicated write path (see `docs/progress.md`, ADR-008, ADR-009):
 - `SmCommand::DocPut`/`DocDelete` apply into bound shard collections

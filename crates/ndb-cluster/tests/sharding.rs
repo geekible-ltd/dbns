@@ -550,3 +550,230 @@ async fn sharded_docs_replicate() {
     assert_ne!(tag_doc_id(1, 5), tag_doc_id(2, 5));
     assert_ne!(tag_doc_id(1, 5), tag_doc_id(1, 6));
 }
+
+/// P9-W5 acceptance: `ShardReader` — tagged-id `get` resolves on a
+/// replica; `find` scatters the query to every vshard, merges by sort
+/// keys / applies global skip+limit; `freshness` reports per-replica
+/// applied log indexes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharded_reads_scatter_merge() {
+    use ndb_cluster::{ShardPeer, ShardReader, ShardWriter};
+    use ndb_common::ids::DocumentId;
+    use ndb_document::{Document, Value};
+
+    // ── cluster + 8 vshards rf=2 + 12 docs (same boot as W4 test) ──
+    let router = MemRouter::new();
+    let cfg = test_config();
+    let mut nodes = Vec::new();
+    for id in 1..=3u64 {
+        let mut n = TestNode::create(id);
+        let e = n.engine().clone();
+        n.cluster = if id == 1 {
+            Some(
+                Cluster::bootstrap_mem(
+                    1,
+                    info(1),
+                    "ndb-shards",
+                    e.txns_arc(),
+                    e.pool(),
+                    Arc::clone(&router),
+                    Arc::clone(&cfg),
+                )
+                .await
+                .unwrap(),
+            )
+        } else {
+            Some(
+                Cluster::join_mem(
+                    id,
+                    e.txns_arc(),
+                    e.pool(),
+                    Arc::clone(&router),
+                    Arc::clone(&cfg),
+                )
+                .await
+                .unwrap(),
+            )
+        };
+        nodes.push(n);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while nodes[0]
+        .cluster()
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .is_none()
+    {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    nodes[0].cluster().add_member(2, info(2)).await.unwrap();
+    nodes[0].cluster().add_member(3, info(3)).await.unwrap();
+    let spec = nodes[0]
+        .cluster()
+        .enable_sharding(DB, COLL, VSHARDS, RF, Partitioner::Hash, "_id")
+        .await
+        .unwrap();
+    let member_map: BTreeMap<NodeId, ndb_raft::Node> = (1..=3u64)
+        .map(|id| {
+            (
+                id,
+                ndb_raft::Node {
+                    addr: format!("mem://{id}"),
+                },
+            )
+        })
+        .collect();
+    for n in &mut nodes {
+        let e = n.engine().clone();
+        n.shards = Some(Arc::new(ShardGroups::new(
+            n.id,
+            Arc::clone(&router),
+            Arc::clone(&cfg),
+        )));
+        n.shards
+            .as_ref()
+            .unwrap()
+            .open_local(Arc::clone(&e), DB, COLL, &spec)
+            .await
+            .unwrap();
+    }
+    for v in 0..VSHARDS {
+        let first = spec.replicas_of(v)[0];
+        let node = nodes.iter().find(|n| n.id == first).unwrap();
+        node.shards
+            .as_ref()
+            .unwrap()
+            .initialize(DB, COLL, &spec, v, &member_map)
+            .await
+            .unwrap();
+    }
+
+    let sgs: Vec<Arc<ShardGroups<MemIo>>> = nodes
+        .iter()
+        .map(|n| n.shards.as_ref().unwrap().clone())
+        .collect();
+    let writer = ShardWriter::new(nodes[0].cluster(), &sgs);
+
+    // 12 docs, distinct routing keys — spread across several vshards.
+    let mut ids = Vec::new();
+    for i in 0..12u64 {
+        let name = format!("user{i}");
+        let mut fields = BTreeMap::new();
+        fields.insert("name".to_string(), Value::String(name.clone()));
+        fields.insert("age".to_string(), Value::Int(20 + i as i64));
+        let doc = Document::new(DocumentId::new(0), fields);
+        let id = writer.put(DB, COLL, name.as_bytes(), &doc).await.unwrap();
+        ids.push((i as i64, id));
+    }
+    // Confirm we actually scattered (else the merge test is vacuous).
+    let touched: std::collections::BTreeSet<u32> = ids
+        .iter()
+        .map(|(_, id)| ndb_raft::doc_id_vshard(*id))
+        .collect();
+    assert!(
+        touched.len() >= 3,
+        "docs only hit {} vshards",
+        touched.len()
+    );
+
+    // Wait for convergence on every touched vshard's replicas.
+    let peers: Vec<ShardPeer<MemIo>> = nodes
+        .iter()
+        .map(|n| ShardPeer {
+            node_id: n.id,
+            engine: Arc::clone(n.engine()),
+            shards: Arc::clone(n.shards.as_ref().unwrap()),
+        })
+        .collect();
+    let reader = ShardReader::new(nodes[0].cluster(), &peers);
+    for (_, id) in &ids {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(Some(_)) = reader.get(DB, COLL, *id).await {
+                break;
+            }
+            assert!(Instant::now() < deadline, "doc {id} never readable");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // ── get: tagged id self-routes, returns the doc ──
+    for (i, id) in &ids {
+        let d = reader.get(DB, COLL, *id).await.unwrap().unwrap();
+        assert_eq!(d.id.get(), *id);
+        assert_eq!(d.fields.get("age"), Some(&Value::Int(20 + i)));
+    }
+    // Missing id → None (not an error).
+    assert!(reader
+        .get(DB, COLL, ndb_raft::tag_doc_id(0, 999_999))
+        .await
+        .unwrap()
+        .is_none());
+
+    // ── find: scatter to all vshards, global sort + limit ──
+    let r = reader
+        .find(
+            DB,
+            COLL,
+            r#"{"database":"app","collection":"docs",
+               "filter":{"age":{"$gte":20}},
+               "sort":{"age":-1},"limit":5}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.docs.len(), 5);
+    let ages: Vec<i64> = r
+        .docs
+        .iter()
+        .map(|d| match d.fields.get("age") {
+            Some(Value::Int(a)) => *a,
+            _ => panic!("age missing"),
+        })
+        .collect();
+    assert_eq!(ages, vec![31, 30, 29, 28, 27], "global top-5 desc");
+
+    // skip+limit window across the merged stream.
+    let r = reader
+        .find(
+            DB,
+            COLL,
+            r#"{"database":"app","collection":"docs",
+               "sort":{"age":1},"skip":2,"limit":3}"#,
+        )
+        .await
+        .unwrap();
+    let ages: Vec<i64> = r
+        .docs
+        .iter()
+        .map(|d| match d.fields.get("age") {
+            Some(Value::Int(a)) => *a,
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(ages, vec![22, 23, 24], "global skip/limit window");
+
+    // Filter pushed down per shard.
+    let r = reader
+        .find(
+            DB,
+            COLL,
+            r#"{"database":"app","collection":"docs",
+               "filter":{"name":"user7"}}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.docs.len(), 1);
+    assert_eq!(r.docs[0].fields.get("age"), Some(&Value::Int(27)));
+
+    // ── freshness: replicas of touched vshards report applied indexes ──
+    let f = reader.freshness(DB, COLL).await.unwrap();
+    assert_eq!(f.len(), VSHARDS as usize);
+    for &v in &touched {
+        let per = &f[&v];
+        assert_eq!(per.len(), RF as usize, "vshard {v} replica freshness");
+        assert!(per.values().all(|&i| i > 0));
+    }
+}

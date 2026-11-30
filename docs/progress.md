@@ -230,10 +230,22 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       key→vshard→leader→`client_write` (ForwardToLeader-retry); returns
       the tagged id. Test: 3 docs upsert+delete converge on every
       replica of their vshard; double-delete idempotent.
-- [ ] **P9-W5 Distributed reads + coordinator** (§14): key→vshard→node
-      routing; scatter-gather find/aggregate/text/vector with local
-      push-down; compact candidate records; merge + global sort/top-K;
-      freshness metadata
+- [x] **P9-W5 Distributed reads + coordinator** (§14): `ndb-cluster::
+      coord` — `ShardReader` over `ShardPeer{node,engine,shards}`.
+      `get(doc_id)` — tagged id self-routes to its vshard, leader-
+      preferred replica, replica fallback. `find` — parses once, rewrites
+      `collection→"{coll}/v{v}"` per vshard, `limit→skip+limit`/
+      `skip→0`, runs local `QueryEngine::find` on one replica each,
+      merges score-desc (text/vector) or sort-key order via the same
+      `cmp_values`/`get_path` semantics as the executor, applies global
+      skip+limit; missing shard collections contribute zero docs; no
+      reachable replica fails the query. `freshness` — per-vshard,
+      per-replica applied log index (`KvsMachine::applied_index`) = the
+      staleness bound for replica reads. Test: 12 docs across ≥3
+      vshards — get per id, global top-5 desc merge, skip+limit window,
+      filter push-down, freshness on all replicas. Aggregate-pipeline
+      merge ($group partials) and shard index-definition propagation
+      (text/vector on shards) remain follow-up work.
 - [ ] **P9-W6 Membership + failover** (§4.1, §4.4): add/remove nodes via
       Raft membership changes; failure detection → per-shard re-election;
       kill tests — 1 replica lost: writes continue; 2 lost: writes block
