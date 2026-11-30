@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::IntoResponse;
@@ -21,13 +21,16 @@ use serde_json::{Value as J, json};
 use ndb_common::error::Error;
 use ndb_document::{Schema, json as djson};
 use ndb_page::PageIo;
+use ndb_security::{Access, Action, Directory, Principal, apply_field_rules};
 use serde::Deserialize;
 
 /// Shared application state.
 pub struct AppState<P: PageIo + Send + Sync + 'static> {
     pub engine: Arc<ndb_index::Engine<P>>,
     pub qe: ndb_aggregation::QueryEngine,
-    pub auth: auth::AuthState,
+    /// `Some` = authentication + RBAC enforced (§17); `None` = open
+    /// access mode (`security.authentication_enabled: false`).
+    pub security: Option<Arc<ndb_security::Security>>,
     /// Optional effective config for `/admin/config` (§15.7) — secrets are
     /// redacted before serialisation.
     pub config: Mutex<Option<serde_yaml::Value>>,
@@ -48,7 +51,7 @@ impl<P: PageIo + Send + Sync + 'static> AppState<P> {
         Self {
             engine,
             qe: ndb_aggregation::QueryEngine::new(),
-            auth: Arc::new(auth::AuthConfig::default()),
+            security: None,
             config: Mutex::new(None),
             started: std::time::Instant::now(),
             grpc_target: Mutex::new(None),
@@ -56,6 +59,33 @@ impl<P: PageIo + Send + Sync + 'static> AppState<P> {
             cluster: None,
         }
     }
+
+    /// Authorise `principal` for `action` on `(db, coll)` — the
+    /// per-handler §17.2 gate. Open mode (`security: None`) always
+    /// grants with no field rules. Denials surface as 403 via
+    /// [`ApiError`].
+    pub(crate) fn gate(
+        &self,
+        principal: &Principal,
+        action: Action,
+        db: &str,
+        coll: Option<&str>,
+    ) -> ApiResult<Access> {
+        match &self.security {
+            None => Ok(Access::default()),
+            Some(_) => {
+                let dir = Directory::new(&self.engine);
+                let txn = dir.read_txn()?;
+                Ok(dir.authorize(&txn, principal, action, db, coll)?)
+            }
+        }
+    }
+}
+
+/// [`Access::field_rules`] applied to a serialised document —
+/// `deny` strips, `mask` nulls (dot paths; `ndb_security::fields`).
+fn apply_rules(acc: &Access, doc: &mut J) {
+    apply_field_rules(&acc.field_rules, doc);
 }
 
 /// Builds the `/api/v1` router.
@@ -135,6 +165,20 @@ where
         )
         // cluster (§15.6 — single-node stub until Phase 9)
         .route("/cluster/status", get(cluster_status::<P>))
+        // auth (§17.3) — login is UNAUTHENTICATED-listed
+        .route("/auth/login", post(login::<P>))
+        .route("/auth/logout", post(logout::<P>))
+        // security administration (§17.2) — USER_ADMIN-gated
+        .route("/admin/users", get(admin_users::<P>).post(admin_create_user::<P>))
+        .route("/admin/users/{name}/keys", post(admin_issue_key::<P>))
+        .route(
+            "/admin/users/{name}/keys/{id}",
+            axum::routing::delete(admin_revoke_key::<P>),
+        )
+        .route(
+            "/admin/tenants",
+            get(admin_tenants::<P>).post(admin_create_tenant::<P>),
+        )
         // admin (§15.7)
         .route("/admin/metrics", get(admin_metrics::<P>))
         .route(
@@ -147,8 +191,8 @@ where
         .route("/admin/txn", get(admin_txn::<P>))
         .route("/admin/info", get(admin_info::<P>))
         .layer(middleware::from_fn_with_state(
-            Arc::clone(&state.auth),
-            auth::auth_middleware,
+            Arc::clone(&state),
+            auth::auth_middleware::<P>,
         ))
         .with_state(state);
     Router::new().nest("/api/v1", api)
@@ -171,6 +215,7 @@ impl IntoResponse for ApiError {
             Error::InvalidInput(_) => StatusCode::BAD_REQUEST,
             Error::Transaction(_) => StatusCode::CONFLICT,
             Error::Config(_) => StatusCode::BAD_REQUEST,
+            Error::Security(_) => StatusCode::FORBIDDEN,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(json!({ "error": self.0.to_string() }))).into_response()
@@ -193,24 +238,53 @@ async fn ready() -> &'static str {
 
 async fn list_databases<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let dbs = st.engine.list_databases(&txn).map_err(ApiError::from)?;
+    // §17.1: tenants see only databases they may read.
+    let dbs: Vec<String> = dbs
+        .into_iter()
+        .filter(|d| st.gate(&p.0, Action::READ, d, None).is_ok())
+        .collect();
     Ok(Json(json!({ "databases": dbs })))
 }
 
 #[derive(Deserialize)]
 struct NameBody {
     name: String,
+    /// Owning tenant (§17.1) — defaults to the caller's; overriding
+    /// requires cluster `ADMIN`.
+    #[serde(default)]
+    tenant: Option<String>,
 }
 
 async fn create_database<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Json(body): Json<NameBody>,
 ) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::DB_ADMIN, "_ndb", None)?;
+    let dir = Directory::new(&st.engine);
+    let owner = match &body.tenant {
+        Some(t) => {
+            // Reassigning ownership is a cluster-admin privilege.
+            st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
+            let rtxn = dir.read_txn()?;
+            dir.get_tenant(&rtxn, t)
+                .map_err(ApiError::from)?
+                .ok_or_else(|| ApiError(Error::NotFound(format!("tenant '{t}'"))))?;
+            t.clone()
+        }
+        None => p.0.tenant.clone(),
+    };
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     st.engine
         .create_database(&mut txn, &body.name)
+        .map_err(ApiError::from)?;
+    // §17.1: record tenant ownership in the same commit — TenantDbs
+    // privileges resolve through it.
+    dir.set_db_owner(&mut txn, &body.name, &owner)
         .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
     Ok((StatusCode::CREATED, Json(json!({ "database": body.name }))))
@@ -218,8 +292,10 @@ async fn create_database<P: PageIo + Send + Sync + 'static>(
 
 async fn get_database<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path(db): Path<String>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::READ, &db, None)?;
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let colls = st
         .engine
@@ -239,11 +315,16 @@ async fn get_database<P: PageIo + Send + Sync + 'static>(
 
 async fn drop_database<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path(db): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::DB_ADMIN, &db, None)?;
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     st.engine
         .drop_database(&mut txn, &db)
+        .map_err(ApiError::from)?;
+    Directory::new(&st.engine)
+        .remove_db_owner(&mut txn, &db)
         .map_err(ApiError::from)?;
     txn.commit().map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT)
@@ -253,8 +334,10 @@ async fn drop_database<P: PageIo + Send + Sync + 'static>(
 
 async fn list_collections<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path(db): Path<String>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::READ, &db, None)?;
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let colls = st
         .engine
@@ -274,9 +357,11 @@ struct CollectionBody {
 
 async fn create_collection<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path(db): Path<String>,
     Json(body): Json<CollectionBody>,
 ) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::CREATE_COLLECTION, &db, None)?;
     let schema = match &body.schema {
         Some(j) => schema_from_json(j)?,
         None => Schema::new(),
@@ -349,8 +434,10 @@ fn parse_dtype(t: &str) -> ApiResult<ndb_document::DataType> {
 
 async fn collection_details<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::READ, &db, Some(&coll))?;
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = st
         .engine
@@ -384,8 +471,10 @@ async fn collection_details<P: PageIo + Send + Sync + 'static>(
 
 async fn drop_collection<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::DROP_COLLECTION, &db, Some(&coll))?;
     if sharded(&st, &db, &coll).is_some() {
         let sc = st.cluster.as_ref().unwrap();
         let key = format!("{db}/{coll}");
@@ -411,9 +500,11 @@ async fn drop_collection<P: PageIo + Send + Sync + 'static>(
 
 async fn insert_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::INSERT, &db, Some(&coll))?;
     if let Some(sc) = sharded(&st, &db, &coll) {
         let id = sc.put(&db, &coll, &body).await.map_err(ApiError::from)?;
         return Ok((StatusCode::CREATED, Json(json!({ "_id": id }))));
@@ -428,15 +519,19 @@ async fn insert_document<P: PageIo + Send + Sync + 'static>(
 
 async fn get_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll, id)): Path<(String, String, u64)>,
 ) -> ApiResult<Json<J>> {
+    let acc = st.gate(&p.0, Action::READ, &db, Some(&coll))?;
     if let Some(sc) = sharded(&st, &db, &coll) {
         let doc = sc
             .get(&db, &coll, id)
             .await
             .map_err(ApiError::from)?
             .ok_or_else(|| ApiError(Error::NotFound(format!("document {id}"))))?;
-        return Ok(Json(djson::doc_to_json(&doc)));
+        let mut j = djson::doc_to_json(&doc);
+        apply_rules(&acc, &mut j);
+        return Ok(Json(j));
     }
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = coll_for(&st, &txn, &db, &coll)?;
@@ -444,14 +539,18 @@ async fn get_document<P: PageIo + Send + Sync + 'static>(
         .get(&txn, ndb_common::ids::DocumentId::new(id))
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError(Error::NotFound(format!("document {id}"))))?;
-    Ok(Json(djson::doc_to_json(&doc)))
+    let mut j = djson::doc_to_json(&doc);
+    apply_rules(&acc, &mut j);
+    Ok(Json(j))
 }
 
 async fn replace_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll, id)): Path<(String, String, u64)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::UPDATE, &db, Some(&coll))?;
     if let Some(sc) = sharded(&st, &db, &coll) {
         sc.put_with_id(&db, &coll, id, &body)
             .await
@@ -470,9 +569,11 @@ async fn replace_document<P: PageIo + Send + Sync + 'static>(
 
 async fn patch_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll, id)): Path<(String, String, u64)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::UPDATE, &db, Some(&coll))?;
     if let Some(sc) = sharded(&st, &db, &coll) {
         let cur = sc
             .get(&db, &coll, id)
@@ -521,8 +622,10 @@ async fn patch_document<P: PageIo + Send + Sync + 'static>(
 
 async fn delete_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll, id)): Path<(String, String, u64)>,
 ) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::DELETE, &db, Some(&coll))?;
     if let Some(sc) = sharded(&st, &db, &coll) {
         let existed = sc.delete(&db, &coll, id).await.map_err(ApiError::from)?;
         if !existed {
@@ -547,6 +650,7 @@ async fn delete_document<P: PageIo + Send + Sync + 'static>(
 /// transaction, atomic across the batch.
 async fn bulk_documents<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
@@ -563,8 +667,10 @@ async fn bulk_documents<P: PageIo + Send + Sync + 'static>(
                 .as_object()
                 .ok_or_else(|| ApiError(Error::InvalidInput("bulk op must be object".into())))?;
             if let Some(d) = o.get("insert") {
+                st.gate(&p.0, Action::INSERT, &db, Some(&coll))?;
                 sc.put(&db, &coll, d).await.map_err(ApiError::from)?;
             } else if let Some(u) = o.get("update") {
+                st.gate(&p.0, Action::UPDATE, &db, Some(&coll))?;
                 let id = u
                     .get("id")
                     .and_then(J::as_u64)
@@ -590,6 +696,7 @@ async fn bulk_documents<P: PageIo + Send + Sync + 'static>(
                     .await
                     .map_err(ApiError::from)?;
             } else if let Some(d) = o.get("delete") {
+                st.gate(&p.0, Action::DELETE, &db, Some(&coll))?;
                 let id = d
                     .get("id")
                     .and_then(J::as_u64)
@@ -612,9 +719,11 @@ async fn bulk_documents<P: PageIo + Send + Sync + 'static>(
             .as_object()
             .ok_or_else(|| ApiError(Error::InvalidInput("bulk op must be object".into())))?;
         if let Some(d) = o.get("insert") {
+            st.gate(&p.0, Action::INSERT, &db, Some(&coll))?;
             c.insert(&mut txn, djson::doc_from_json(d).map_err(ApiError::from)?)
                 .map_err(ApiError::from)?;
         } else if let Some(u) = o.get("update") {
+            st.gate(&p.0, Action::UPDATE, &db, Some(&coll))?;
             let id = u
                 .get("id")
                 .and_then(J::as_u64)
@@ -636,6 +745,7 @@ async fn bulk_documents<P: PageIo + Send + Sync + 'static>(
             }
             c.update(&mut txn, did, doc).map_err(ApiError::from)?;
         } else if let Some(d) = o.get("delete") {
+            st.gate(&p.0, Action::DELETE, &db, Some(&coll))?;
             let id = d
                 .get("id")
                 .and_then(J::as_u64)
@@ -689,9 +799,11 @@ fn shard_unsupported(what: &str) -> ApiError {
 
 async fn search_text<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    let acc = st.gate(&p.0, Action::SEARCH, &db, Some(&coll))?;
     let query = body
         .get("query")
         .and_then(J::as_str)
@@ -738,19 +850,21 @@ async fn search_text<P: PageIo + Send + Sync + 'static>(
         }
     };
     Ok(Json(json!({
-        "hits": hits.iter().map(|h| json!({
-            "_id": h.doc_id.get(),
-            "score": h.score,
-            "doc": djson::doc_to_json(&h.doc),
-        })).collect::<Vec<_>>()
+        "hits": hits.iter().map(|h| {
+            let mut d = djson::doc_to_json(&h.doc);
+            apply_rules(&acc, &mut d);
+            json!({ "_id": h.doc_id.get(), "score": h.score, "doc": d })
+        }).collect::<Vec<_>>()
     })))
 }
 
 async fn search_vector<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    let acc = st.gate(&p.0, Action::SEARCH, &db, Some(&coll))?;
     if sharded(&st, &db, &coll).is_some() {
         return Err(shard_unsupported("vector search"));
     }
@@ -774,19 +888,21 @@ async fn search_vector<P: PageIo + Send + Sync + 'static>(
         .search_vector(&txn, &iname, &vector, k, ef_n)
         .map_err(ApiError::from)?;
     Ok(Json(json!({
-        "hits": hits.iter().map(|h| json!({
-            "_id": h.doc_id.get(),
-            "score": h.score,
-            "doc": djson::doc_to_json(&h.doc),
-        })).collect::<Vec<_>>()
+        "hits": hits.iter().map(|h| {
+            let mut d = djson::doc_to_json(&h.doc);
+            apply_rules(&acc, &mut d);
+            json!({ "_id": h.doc_id.get(), "score": h.score, "doc": d })
+        }).collect::<Vec<_>>()
     })))
 }
 
 async fn search_hybrid<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    let acc = st.gate(&p.0, Action::SEARCH, &db, Some(&coll))?;
     if sharded(&st, &db, &coll).is_some() {
         return Err(shard_unsupported("hybrid search"));
     }
@@ -839,12 +955,11 @@ async fn search_hybrid<P: PageIo + Send + Sync + 'static>(
     let c = coll_for(&st, &txn, &db, &coll)?;
     let hits = c.search_hybrid(&txn, &q).map_err(ApiError::from)?;
     Ok(Json(json!({
-        "hits": hits.iter().map(|h| json!({
-            "_id": h.doc_id.get(),
-            "score": h.score,
-            "legs": h.legs,
-            "doc": djson::doc_to_json(&h.doc),
-        })).collect::<Vec<_>>()
+        "hits": hits.iter().map(|h| {
+            let mut d = djson::doc_to_json(&h.doc);
+            apply_rules(&acc, &mut d);
+            json!({ "_id": h.doc_id.get(), "score": h.score, "legs": h.legs, "doc": d })
+        }).collect::<Vec<_>>()
     })))
 }
 
@@ -867,9 +982,11 @@ fn jvec_f32(body: &J, key: &str) -> ApiResult<Vec<f32>> {
 
 async fn aggregate<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    let acc = st.gate(&p.0, Action::FIND, &db, Some(&coll))?;
     if sharded(&st, &db, &coll).is_some() {
         return Err(shard_unsupported("aggregate pipelines"));
     }
@@ -888,16 +1005,22 @@ async fn aggregate<P: PageIo + Send + Sync + 'static>(
             &ndb_aggregation::AggLimits::default(),
         )
         .map_err(ApiError::from)?;
-    Ok(Json(
-        json!({ "docs": docs.iter().map(djson::doc_to_json).collect::<Vec<_>>() }),
-    ))
+    Ok(Json(json!({
+        "docs": docs.iter().map(|d| {
+            let mut j = djson::doc_to_json(d);
+            apply_rules(&acc, &mut j);
+            j
+        }).collect::<Vec<_>>()
+    })))
 }
 
 async fn explain<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::FIND, &db, Some(&coll))?;
     if sharded(&st, &db, &coll).is_some() {
         return Err(shard_unsupported("explain"));
     }
@@ -916,9 +1039,11 @@ async fn explain<P: PageIo + Send + Sync + 'static>(
 
 async fn find<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    let acc = st.gate(&p.0, Action::FIND, &db, Some(&coll))?;
     let query = query_with_coll(&body, &db, &coll)?;
     if let Some(sc) = sharded(&st, &db, &coll) {
         // Scatter-gather: ShardReader rewrites collection → "{coll}/v{v}"
@@ -928,7 +1053,11 @@ async fn find<P: PageIo + Send + Sync + 'static>(
             .await
             .map_err(ApiError::from)?;
         return Ok(Json(json!({
-            "docs": r.docs.iter().map(djson::doc_to_json).collect::<Vec<_>>(),
+            "docs": r.docs.iter().map(|d| {
+                let mut j = djson::doc_to_json(d);
+                apply_rules(&acc, &mut j);
+                j
+            }).collect::<Vec<_>>(),
             "scores": r.scores,
             "explain": r.explain,
         })));
@@ -946,7 +1075,11 @@ async fn find<P: PageIo + Send + Sync + 'static>(
         )
         .map_err(ApiError::from)?;
     Ok(Json(json!({
-        "docs": r.docs.iter().map(djson::doc_to_json).collect::<Vec<_>>(),
+        "docs": r.docs.iter().map(|d| {
+            let mut j = djson::doc_to_json(d);
+            apply_rules(&acc, &mut j);
+            j
+        }).collect::<Vec<_>>(),
         "scores": r.scores,
         "explain": r.explain,
     })))
@@ -968,8 +1101,10 @@ fn query_with_coll(body: &J, db: &str, coll: &str) -> ApiResult<J> {
 
 async fn list_indexes<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::READ, &db, Some(&coll))?;
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = coll_for(&st, &txn, &db, &coll)?;
     let m = c.meta();
@@ -991,9 +1126,11 @@ async fn list_indexes<P: PageIo + Send + Sync + 'static>(
 
 async fn create_index<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::INDEX_ADMIN, &db, Some(&coll))?;
     let name = body
         .get("name")
         .and_then(J::as_str)
@@ -1081,8 +1218,10 @@ async fn create_index<P: PageIo + Send + Sync + 'static>(
 
 async fn drop_index<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::INDEX_ADMIN, &db, Some(&coll))?;
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     let mut c = coll_for(&st, &txn, &db, &coll)?;
     let kind = index_kind(&c, &name)?;
@@ -1098,8 +1237,10 @@ async fn drop_index<P: PageIo + Send + Sync + 'static>(
 
 async fn index_status<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::READ, &db, Some(&coll))?;
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = coll_for(&st, &txn, &db, &coll)?;
     let kind = index_kind(&c, &name)?;
@@ -1123,8 +1264,10 @@ async fn index_status<P: PageIo + Send + Sync + 'static>(
 
 async fn rebuild_index<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::INDEX_ADMIN, &db, Some(&coll))?;
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     let mut c = coll_for(&st, &txn, &db, &coll)?;
     let kind = index_kind(&c, &name)?;
@@ -1144,8 +1287,10 @@ async fn rebuild_index<P: PageIo + Send + Sync + 'static>(
 
 async fn validate_index<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::READ, &db, Some(&coll))?;
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = coll_for(&st, &txn, &db, &coll)?;
     let kind = index_kind(&c, &name)?;
@@ -1182,7 +1327,9 @@ fn index_kind<P: PageIo + Send + Sync + 'static>(
 
 async fn cluster_status<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     if let Some(sc) = &st.cluster {
         return Ok(Json(sc.status_json()));
     }
@@ -1198,7 +1345,9 @@ async fn cluster_status<P: PageIo + Send + Sync + 'static>(
 
 async fn admin_metrics<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     let txns = st.engine.txns();
     let (frames, resident, fetches, evictions) = st.engine.pool().pool_stats();
     Ok(Json(json!({
@@ -1218,7 +1367,9 @@ async fn admin_metrics<P: PageIo + Send + Sync + 'static>(
 
 async fn admin_config<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     let cfg = st.config.lock().unwrap().clone();
     let j = cfg
         .as_ref()
@@ -1255,7 +1406,9 @@ fn redact(v: &mut J) {
 
 async fn admin_storage<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     let (frames, resident, fetches, evictions) = st.engine.pool().pool_stats();
     let txns = st.engine.txns();
     Ok(Json(json!({
@@ -1272,7 +1425,9 @@ async fn admin_storage<P: PageIo + Send + Sync + 'static>(
 
 async fn admin_txn<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     let txns = st.engine.txns();
     Ok(Json(json!({
         "active_transactions": txns.active_transactions(),
@@ -1284,7 +1439,9 @@ async fn admin_txn<P: PageIo + Send + Sync + 'static>(
 
 async fn admin_info<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     let _ = st;
     Ok(Json(json!({
         "name": "ndb",
@@ -1302,8 +1459,10 @@ async fn admin_info<P: PageIo + Send + Sync + 'static>(
 /// update,delete,find,text,vector,hybrid}}` (all optional).
 async fn stress_start<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     if let Some(h) = st.stress.lock().unwrap().as_ref()
         && h.is_running()
     {
@@ -1328,7 +1487,9 @@ async fn stress_start<P: PageIo + Send + Sync + 'static>(
 /// `GET /admin/stress` — live status + per-op latency histograms.
 async fn stress_status<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     match st.stress.lock().unwrap().as_ref() {
         Some(h) => Ok(Json(h.snapshot())),
         None => Ok(Json(json!({ "phase": "idle" }))),
@@ -1339,7 +1500,9 @@ async fn stress_status<P: PageIo + Send + Sync + 'static>(
 /// (checked per op) and the phase flips to done.
 async fn stress_stop<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
 ) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
     match st.stress.lock().unwrap().as_ref() {
         Some(h) => {
             h.stop();
@@ -1347,4 +1510,198 @@ async fn stress_stop<P: PageIo + Send + Sync + 'static>(
         }
         None => Err(ApiError(Error::NotFound("no stress run".into()))),
     }
+}
+
+// ---- authentication + security administration (§17.3) ---------------------
+
+#[derive(Deserialize)]
+struct LoginBody {
+    name: String,
+    password: String,
+}
+
+/// `POST /auth/login {name, password}` → session token (24h TTL).
+/// Sessions are node-local — API keys are the stable cross-node
+/// credential (see `ndb_security::sessions`).
+async fn login<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    Json(body): Json<LoginBody>,
+) -> ApiResult<axum::response::Response> {
+    let Some(sec) = &st.security else {
+        return Err(ApiError(Error::InvalidInput(
+            "authentication is disabled".into(),
+        )));
+    };
+    let dir = Directory::new(&st.engine);
+    let txn = dir.read_txn()?;
+    let Some(p) = dir
+        .authenticate_password(&txn, &body.name, &body.password)
+        .map_err(ApiError::from)?
+    else {
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid credentials" })),
+        )
+            .into_response());
+    };
+    let token = sec.sessions.issue(p.clone());
+    Ok(Json(json!({
+        "token": token,
+        "token_type": "session",
+        "expires_in_secs": ndb_security::DEFAULT_SESSION_TTL.as_secs(),
+        "principal": {"name": p.name, "tenant": p.tenant, "roles": p.roles},
+    }))
+    .into_response())
+}
+
+/// `POST /auth/logout` — revokes the presented Bearer session.
+async fn logout<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    req: axum::extract::Request,
+) -> ApiResult<Json<J>> {
+    let Some(sec) = &st.security else {
+        return Err(ApiError(Error::InvalidInput(
+            "authentication is disabled".into(),
+        )));
+    };
+    let token = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or("");
+    Ok(Json(json!({ "revoked": sec.sessions.revoke(token) })))
+}
+
+#[derive(Deserialize)]
+struct NewUserBody {
+    name: String,
+    #[serde(default = "default_tenant_str")]
+    tenant: String,
+    password: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+}
+
+fn default_tenant_str() -> String {
+    ndb_security::DEFAULT_TENANT.into()
+}
+
+/// `GET /admin/users` — USER_ADMIN. `POST` creates a user.
+async fn admin_users<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::USER_ADMIN, "_ndb", None)?;
+    let dir = Directory::new(&st.engine);
+    let txn = dir.read_txn()?;
+    Ok(Json(json!({ "users": dir.list_users(&txn).map_err(ApiError::from)? })))
+}
+
+async fn admin_create_user<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<NewUserBody>,
+) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::USER_ADMIN, "_ndb", None)?;
+    let dir = Directory::new(&st.engine);
+    let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
+    dir.create_user(
+        &mut txn,
+        &body.name,
+        &body.tenant,
+        body.password.as_deref(),
+        body.roles,
+    )
+    .map_err(ApiError::from)?;
+    txn.commit().map_err(ApiError::from)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "user": body.name, "tenant": body.tenant })),
+    ))
+}
+
+#[derive(Deserialize)]
+struct KeyBody {
+    #[serde(default)]
+    label: String,
+}
+
+/// `POST /admin/users/{name}/keys {label}` — returns the raw key once.
+async fn admin_issue_key<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Path(name): Path<String>,
+    Json(body): Json<KeyBody>,
+) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::USER_ADMIN, "_ndb", None)?;
+    let dir = Directory::new(&st.engine);
+    let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
+    let key = dir
+        .issue_api_key(&mut txn, &name, &body.label)
+        .map_err(ApiError::from)?;
+    txn.commit().map_err(ApiError::from)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "user": name, "api_key": key,
+                     "note": "shown once — only its hash is stored" })),
+    ))
+}
+
+async fn admin_revoke_key<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Path((name, id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::USER_ADMIN, "_ndb", None)?;
+    let dir = Directory::new(&st.engine);
+    let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
+    dir.revoke_api_key(&mut txn, &name, &id)
+        .map_err(ApiError::from)?;
+    txn.commit().map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct NewTenantBody {
+    name: String,
+    #[serde(default)]
+    limits: Option<ndb_security::TenantLimits>,
+}
+
+async fn admin_tenants<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::USER_ADMIN, "_ndb", None)?;
+    let dir = Directory::new(&st.engine);
+    let txn = dir.read_txn()?;
+    Ok(Json(
+        json!({ "tenants": dir.list_tenants(&txn).map_err(ApiError::from)? }),
+    ))
+}
+
+async fn admin_create_tenant<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<NewTenantBody>,
+) -> ApiResult<impl IntoResponse> {
+    st.gate(&p.0, Action::USER_ADMIN, "_ndb", None)?;
+    let dir = Directory::new(&st.engine);
+    let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
+    dir.put_tenant(
+        &mut txn,
+        &ndb_security::Tenant {
+            name: body.name.clone(),
+            limits: body.limits.unwrap_or_default(),
+            state: ndb_security::RecordState::Active,
+            format_version: ndb_security::SECURITY_FORMAT_VERSION,
+        },
+    )
+    .map_err(ApiError::from)?;
+    txn.commit().map_err(ApiError::from)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "tenant": body.name })),
+    ))
 }

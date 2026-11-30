@@ -83,6 +83,8 @@ storage:
   buffer_pool_size: 128MB
 monitoring:
   metrics_port: {metrics}
+security:
+  authentication_enabled: false
 logging:
   level: warn
   structured: false

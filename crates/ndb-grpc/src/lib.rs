@@ -21,6 +21,9 @@ pub mod proto {
     pub use ndb_proto::*;
 }
 
+pub mod auth;
+
+use ndb_security::{Action, apply_to_json_str};
 use proto::administration_service_server::AdministrationService;
 use proto::cluster_service_server::ClusterService;
 use proto::collection_service_server::CollectionService;
@@ -72,10 +75,15 @@ fn shard_unsupported(what: &str) -> Status {
     ))
 }
 
-fn doc_hit(doc: &ndb_document::Document, score: f64, legs: &[&str]) -> DocHit {
+fn doc_hit(
+    doc: &ndb_document::Document,
+    score: f64,
+    legs: &[&str],
+    rules: &ndb_security::FieldRules,
+) -> DocHit {
     DocHit {
         doc: Some(DocJson {
-            json: djson::doc_to_json(doc).to_string(),
+            json: apply_to_json_str(rules, &djson::doc_to_json(doc).to_string()),
         }),
         score,
         legs: legs.iter().map(|s| s.to_string()).collect(),
@@ -95,6 +103,8 @@ pub struct ServerState<P: PageIo + Send + Sync + 'static> {
     pub started: std::time::Instant,
     /// Cluster serving facade — `Some` when `cluster.enabled` (P9-W9).
     pub cluster: Option<Arc<ndb_cluster::ServerCluster<P>>>,
+    /// `Some` = authn/RBAC enforced (§17); `None` = open access mode.
+    pub security: Option<Arc<ndb_security::Security>>,
 }
 
 impl<P: PageIo + Send + Sync + 'static> ServerState<P> {
@@ -104,6 +114,7 @@ impl<P: PageIo + Send + Sync + 'static> ServerState<P> {
             qe: ndb_aggregation::QueryEngine::new(),
             started: std::time::Instant::now(),
             cluster: None,
+            security: None,
         }
     }
 
@@ -135,17 +146,28 @@ pub struct DbSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> DatabaseService for DbSvc<P> {
-    async fn list_databases(&self, _: Request<Empty>) -> Result<Response<DbList>, Status> {
+    async fn list_databases(&self, r: Request<Empty>) -> Result<Response<DbList>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let dbs = self.0.engine.list_databases(&txn).map_err(to_status)?;
+        let dbs: Vec<String> = dbs
+            .into_iter()
+            .filter(|d| self.0.gate(&p, Action::READ, d, None).is_ok())
+            .collect();
         Ok(Response::new(DbList { databases: dbs }))
     }
     async fn create_database(&self, r: Request<NameReq>) -> Result<Response<DbStatus>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::DB_ADMIN, "_ndb", None)?;
         let name = r.into_inner().name;
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         self.0
             .engine
             .create_database(&mut txn, &name)
+            .map_err(to_status)?;
+        // §17.1 tenant ownership rides the same commit.
+        ndb_security::Directory::new(&self.0.engine)
+            .set_db_owner(&mut txn, &name, &p.tenant)
             .map_err(to_status)?;
         txn.commit().map_err(to_status)?;
         Ok(Response::new(DbStatus {
@@ -154,6 +176,8 @@ impl<P: PageIo + Send + Sync + 'static> DatabaseService for DbSvc<P> {
         }))
     }
     async fn get_database(&self, r: Request<NameReq>) -> Result<Response<DbDetail>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::READ, &r.get_ref().name, None)?;
         let name = r.into_inner().name;
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let colls = self
@@ -177,11 +201,16 @@ impl<P: PageIo + Send + Sync + 'static> DatabaseService for DbSvc<P> {
         }))
     }
     async fn drop_database(&self, r: Request<NameReq>) -> Result<Response<DbStatus>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::DB_ADMIN, &r.get_ref().name, None)?;
         let name = r.into_inner().name;
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         self.0
             .engine
             .drop_database(&mut txn, &name)
+            .map_err(to_status)?;
+        ndb_security::Directory::new(&self.0.engine)
+            .remove_db_owner(&mut txn, &name)
             .map_err(to_status)?;
         txn.commit().map_err(to_status)?;
         Ok(Response::new(DbStatus {
@@ -198,6 +227,8 @@ pub struct CollSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
     async fn list_collections(&self, r: Request<DbRef>) -> Result<Response<CollList>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::READ, &r.get_ref().database, None)?;
         let db = r.into_inner().database;
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let colls = self
@@ -211,6 +242,9 @@ impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
         &self,
         r: Request<CreateCollReq>,
     ) -> Result<Response<CollStatus>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0
+            .gate(&p, Action::CREATE_COLLECTION, &r.get_ref().database, None)?;
         let req = r.into_inner();
         let schema = if req.schema_json.is_empty() {
             Schema::new()
@@ -244,6 +278,13 @@ impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
         }))
     }
     async fn get_collection(&self, r: Request<CollRef>) -> Result<Response<CollDetail>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::READ,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let c = coll(&self.0, &txn, &req.database, &req.collection)?;
@@ -260,6 +301,13 @@ impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
         }))
     }
     async fn drop_collection(&self, r: Request<CollRef>) -> Result<Response<CollStatus>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::DROP_COLLECTION,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if sharded(&self.0, &req.database, &req.collection).is_some() {
             let sc = self.0.cluster.as_ref().unwrap();
@@ -291,6 +339,13 @@ pub struct DocSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
     async fn insert(&self, r: Request<InsertReq>) -> Result<Response<InsertRes>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::INSERT,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let doc_j = req.doc.map(|d| d.json).unwrap_or_default();
         let j: J =
@@ -310,6 +365,13 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
         Ok(Response::new(InsertRes { id: id.get() }))
     }
     async fn get(&self, r: Request<DocRef>) -> Result<Response<DocJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::READ,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
             let doc = sc
@@ -318,7 +380,10 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
                 .map_err(to_status)?
                 .ok_or_else(|| Status::not_found(format!("document {}", req.id)))?;
             return Ok(Response::new(DocJson {
-                json: djson::doc_to_json(&doc).to_string(),
+                json: apply_to_json_str(
+                    &acc.field_rules,
+                    &djson::doc_to_json(&doc).to_string(),
+                ),
             }));
         }
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
@@ -328,10 +393,17 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
             .map_err(to_status)?
             .ok_or_else(|| Status::not_found(format!("document {}", req.id)))?;
         Ok(Response::new(DocJson {
-            json: djson::doc_to_json(&doc).to_string(),
+            json: apply_to_json_str(&acc.field_rules, &djson::doc_to_json(&doc).to_string()),
         }))
     }
     async fn replace(&self, r: Request<ReplaceReq>) -> Result<Response<DocJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::UPDATE,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let j: J = serde_json::from_str(&req.doc.map(|d| d.json).unwrap_or_default())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -344,7 +416,7 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
                 o.insert("_id".into(), J::from(req.id));
             }
             return Ok(Response::new(DocJson {
-                json: dj.to_string(),
+                json: apply_to_json_str(&acc.field_rules, &dj.to_string()),
             }));
         }
         let mut doc = djson::doc_from_json(&j).map_err(to_status)?;
@@ -359,10 +431,17 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
         .map_err(to_status)?;
         txn.commit().map_err(to_status)?;
         Ok(Response::new(DocJson {
-            json: djson::doc_to_json(&doc).to_string(),
+            json: apply_to_json_str(&acc.field_rules, &djson::doc_to_json(&doc).to_string()),
         }))
     }
     async fn update(&self, r: Request<UpdateReq>) -> Result<Response<DocJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::UPDATE,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let j: J = serde_json::from_str(&req.patch.map(|d| d.json).unwrap_or_default())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -388,7 +467,7 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
                 .await
                 .map_err(to_status)?;
             return Ok(Response::new(DocJson {
-                json: merged.to_string(),
+                json: apply_to_json_str(&acc.field_rules, &merged.to_string()),
             }));
         }
         let did = ndb_common::ids::DocumentId::new(req.id);
@@ -410,10 +489,17 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
         c.update(&mut txn, did, doc.clone()).map_err(to_status)?;
         txn.commit().map_err(to_status)?;
         Ok(Response::new(DocJson {
-            json: djson::doc_to_json(&doc).to_string(),
+            json: apply_to_json_str(&acc.field_rules, &djson::doc_to_json(&doc).to_string()),
         }))
     }
     async fn delete(&self, r: Request<DocRef>) -> Result<Response<DbStatus>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::DELETE,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
             let ok = sc
@@ -458,6 +544,8 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
         };
         let db = get("x-db")?;
         let coll_name = get("x-collection")?;
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::INSERT, &db, Some(&coll_name))?;
         // Drain the stream before opening the write txn — a Transaction's
         // writer lock isn't Send across `.await`.
         let mut items = Vec::new();
@@ -492,6 +580,13 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
 
     type BulkGetStream = BoxStream<DocJson>;
     async fn bulk_get(&self, r: Request<CollRef>) -> Result<Response<Self::BulkGetStream>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::FIND,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
             let q = json!({
@@ -507,7 +602,10 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
                 .iter()
                 .map(|d| {
                     Ok(DocJson {
-                        json: djson::doc_to_json(d).to_string(),
+                        json: apply_to_json_str(
+                            &acc.field_rules,
+                            &djson::doc_to_json(d).to_string(),
+                        ),
                     })
                 })
                 .collect();
@@ -520,7 +618,10 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
             .into_iter()
             .map(|(_, d)| {
                 Ok(DocJson {
-                    json: djson::doc_to_json(&d).to_string(),
+                    json: apply_to_json_str(
+                        &acc.field_rules,
+                        &djson::doc_to_json(&d).to_string(),
+                    ),
                 })
             })
             .collect();
@@ -536,6 +637,13 @@ pub struct SearchSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>)
 impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
     type FindStream = BoxStream<DocHit>;
     async fn find(&self, r: Request<FindReq>) -> Result<Response<Self::FindStream>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::FIND,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let mut q: J = serde_json::from_str(&req.query_json)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -557,7 +665,14 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
                 .docs
                 .iter()
                 .enumerate()
-                .map(|(i, d)| Ok(doc_hit(d, scores.get(i).copied().unwrap_or(0.0), &[])))
+                .map(|(i, d)| {
+                    Ok(doc_hit(
+                        d,
+                        scores.get(i).copied().unwrap_or(0.0),
+                        &[],
+                        &acc.field_rules,
+                    ))
+                })
                 .collect();
             return Ok(stream_of(items));
         }
@@ -578,7 +693,14 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
             .docs
             .iter()
             .enumerate()
-            .map(|(i, d)| Ok(doc_hit(d, scores.get(i).copied().unwrap_or(0.0), &[])))
+            .map(|(i, d)| {
+                Ok(doc_hit(
+                    d,
+                    scores.get(i).copied().unwrap_or(0.0),
+                    &[],
+                    &acc.field_rules,
+                ))
+            })
             .collect();
         Ok(stream_of(items))
     }
@@ -588,6 +710,13 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         &self,
         r: Request<TextSearchReq>,
     ) -> Result<Response<Self::TextSearchStream>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::SEARCH,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if sharded(&self.0, &req.database, &req.collection).is_some() {
             return Err(shard_unsupported("text search"));
@@ -620,7 +749,7 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         .map_err(to_status)?;
         let items = hits
             .iter()
-            .map(|h| Ok(doc_hit(&h.doc, h.score, &["text"])))
+            .map(|h| Ok(doc_hit(&h.doc, h.score, &["text"], &acc.field_rules)))
             .collect();
         Ok(stream_of(items))
     }
@@ -630,6 +759,13 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         &self,
         r: Request<VectorSearchReq>,
     ) -> Result<Response<Self::VectorSearchStream>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::SEARCH,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if sharded(&self.0, &req.database, &req.collection).is_some() {
             return Err(shard_unsupported("vector search"));
@@ -656,7 +792,7 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
             .map_err(to_status)?;
         let items = hits
             .iter()
-            .map(|h| Ok(doc_hit(&h.doc, h.score, &["vector"])))
+            .map(|h| Ok(doc_hit(&h.doc, h.score, &["vector"], &acc.field_rules)))
             .collect();
         Ok(stream_of(items))
     }
@@ -666,6 +802,13 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         &self,
         r: Request<HybridSearchReq>,
     ) -> Result<Response<Self::HybridSearchStream>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::SEARCH,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let mut q = ndb_hybrid::HybridQuery {
             limit: req.limit.max(1) as usize,
@@ -703,7 +846,7 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
             .iter()
             .map(|h| {
                 let legs: Vec<&str> = h.legs.iter().map(String::as_str).collect();
-                Ok(doc_hit(&h.doc, h.score, &legs))
+                Ok(doc_hit(&h.doc, h.score, &legs, &acc.field_rules))
             })
             .collect();
         Ok(stream_of(items))
@@ -714,6 +857,13 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         &self,
         r: Request<AggregateReq>,
     ) -> Result<Response<Self::AggregateStream>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        let acc = self.0.gate(
+            &p,
+            Action::FIND,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if sharded(&self.0, &req.database, &req.collection).is_some() {
             return Err(shard_unsupported("aggregate pipelines"));
@@ -735,7 +885,10 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
             .iter()
             .map(|d| {
                 Ok(DocJson {
-                    json: djson::doc_to_json(d).to_string(),
+                    json: apply_to_json_str(
+                        &acc.field_rules,
+                        &djson::doc_to_json(d).to_string(),
+                    ),
                 })
             })
             .collect();
@@ -743,6 +896,13 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
     }
 
     async fn explain(&self, r: Request<FindReq>) -> Result<Response<ExplainRes>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::FIND,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if sharded(&self.0, &req.database, &req.collection).is_some() {
             return Err(shard_unsupported("explain"));
@@ -792,6 +952,13 @@ fn index_kind<P: PageIo + Send + Sync + 'static>(
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
     async fn list_indexes(&self, r: Request<CollRef>) -> Result<Response<IndexList>, Status> {
+                let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::READ,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let c = coll(&self.0, &txn, &req.database, &req.collection)?;
@@ -814,6 +981,13 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
         Ok(Response::new(IndexList { json: names }))
     }
     async fn create_index(&self, r: Request<IndexDef>) -> Result<Response<DbStatus>, Status> {
+                let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::INDEX_ADMIN,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         if sharded(&self.0, &req.database, &req.collection).is_some() {
             return Err(shard_unsupported("index creation"));
@@ -878,6 +1052,13 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
         }))
     }
     async fn drop_index(&self, r: Request<IndexRef>) -> Result<Response<DbStatus>, Status> {
+                let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::INDEX_ADMIN,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         let mut c = coll(&self.0, &txn, &req.database, &req.collection)?;
@@ -894,6 +1075,13 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
         }))
     }
     async fn index_status(&self, r: Request<IndexRef>) -> Result<Response<IndexStatusRes>, Status> {
+                let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::READ,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let c = coll(&self.0, &txn, &req.database, &req.collection)?;
@@ -906,6 +1094,13 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
         }))
     }
     async fn rebuild_index(&self, r: Request<IndexRef>) -> Result<Response<DbStatus>, Status> {
+                let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(
+            &p,
+            Action::INDEX_ADMIN,
+            &r.get_ref().database,
+            Some(&r.get_ref().collection),
+        )?;
         let req = r.into_inner();
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         let mut c = coll(&self.0, &txn, &req.database, &req.collection)?;
@@ -933,22 +1128,30 @@ pub struct AdminSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> AdministrationService for AdminSvc<P> {
-    async fn metrics(&self, _: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+    async fn metrics(&self, r: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::ADMIN, "_ndb", None)?;
         Ok(Response::new(aj(self.0.metrics_json())))
     }
-    async fn config(&self, _: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+    async fn config(&self, r: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::ADMIN, "_ndb", None)?;
         Ok(Response::new(aj(
             json!({"config": null, "note": "config snapshot via REST /admin/config"}),
         )))
     }
-    async fn storage(&self, _: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+    async fn storage(&self, r: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::ADMIN, "_ndb", None)?;
         let (frames, resident, fetches, evictions) = self.0.engine.pool().pool_stats();
         Ok(Response::new(aj(json!({
             "buffer_pool": {"frames": frames, "resident_pages": resident, "fetches": fetches, "evictions": evictions},
             "wal": {"durable_lsn": self.0.engine.txns().wal().durable_lsn().get()},
         }))))
     }
-    async fn txn_status(&self, _: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+    async fn txn_status(&self, r: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::ADMIN, "_ndb", None)?;
         let t = self.0.engine.txns();
         Ok(Response::new(aj(json!({
             "active_transactions": t.active_transactions(),
@@ -956,7 +1159,9 @@ impl<P: PageIo + Send + Sync + 'static> AdministrationService for AdminSvc<P> {
             "commit_seq": t.commit_seq(),
         }))))
     }
-    async fn info(&self, _: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+    async fn info(&self, r: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::ADMIN, "_ndb", None)?;
         Ok(Response::new(aj(json!({
             "name": "ndb", "version": env!("CARGO_PKG_VERSION"),
             "features": ["crud", "secondary-index", "full-text", "vector", "hybrid", "aggregation", "mvcc", "grpc"],
@@ -970,6 +1175,8 @@ impl<P: PageIo + Send + Sync + 'static> AdministrationService for AdminSvc<P> {
         &self,
         r: Request<WatchReq>,
     ) -> Result<Response<Self::WatchStatusStream>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::ADMIN, "_ndb", None)?;
         let req = r.into_inner();
         let st = Arc::clone(&self.0);
         let interval = req.interval_ms.max(50);
@@ -993,7 +1200,9 @@ pub struct ClusterSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> ClusterService for ClusterSvc<P> {
-    async fn status(&self, _: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+    async fn status(&self, r: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+        let p = ServerState::<P>::principal(&r)?;
+        self.0.gate(&p, Action::ADMIN, "_ndb", None)?;
         if let Some(sc) = &self.0.cluster {
             return Ok(Response::new(aj(sc.status_json())));
         }

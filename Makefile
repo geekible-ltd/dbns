@@ -14,8 +14,9 @@
 #   make clean   — cargo clean + UI artifacts
 #   make clean-data — also delete ./data (the database files)
 #
-# Auth: unset = open access (dev default). Set NDB_AUTH_READER_TOKEN /
-# NDB_AUTH_WRITER_TOKEN / NDB_AUTH_ADMIN_TOKEN to require bearer tokens.
+# Auth: `security.authentication_enabled` in the YAML (dev default off).
+# With it on, set NDB_ROOT_PASSWORD on first boot to seed 'root' (admin),
+# then POST /api/v1/auth/login or issue API keys via /admin/users/*/keys.
 
 CONFIG   ?= ndb.yaml
 CARGO    ?= cargo

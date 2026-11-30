@@ -77,13 +77,41 @@ pub async fn run(config_path: &Path) -> Result<()> {
         None
     };
 
+    // ---- security (§17) ---------------------------------------------------
+    // One Arc<Security> shared by both listeners — a session minted on
+    // REST authenticates gRPC. `None` = open mode
+    // (`security.authentication_enabled: false`).
+    let security = if config.security.authentication_enabled {
+        let dir = ndb_security::Directory::new(&*engine);
+        let mut txn = engine
+            .txns()
+            .begin_write()
+            .map_err(|e| Error::Config(format!("security bootstrap: {e}")))?;
+        dir.bootstrap(&mut txn)
+            .map_err(|e| Error::Config(format!("security bootstrap: {e}")))?;
+        // First-boot root user: `NDB_ROOT_PASSWORD` env (config-file
+        // secrets stay a KMS concern — W4).
+        if dir.list_users(&txn)?.is_empty() {
+            match std::env::var("NDB_ROOT_PASSWORD") {
+                Ok(pw) if !pw.is_empty() => {
+                    dir.create_user(&mut txn, "root", "_ndb", Some(&pw), vec!["admin".into()])?;
+                    info!("authentication enabled — created 'root' user from NDB_ROOT_PASSWORD");
+                }
+                _ => warn!(
+                    "authentication enabled but no users exist and NDB_ROOT_PASSWORD                      is unset — no principal can authenticate"
+                ),
+            }
+        }
+        txn.commit()?;
+        info!("authentication + RBAC enabled (§17)");
+        Some(Arc::new(ndb_security::Security::new()))
+    } else {
+        None
+    };
+
     // ---- REST (§15) -------------------------------------------------------
-    let auth = auth_from_env();
-    if auth.reader.is_some() || auth.writer.is_some() || auth.admin.is_some() {
-        info!("bearer-token authentication configured");
-    }
     let mut state = ndb_rest::AppState::new(Arc::clone(&engine));
-    state.auth = Arc::new(auth);
+    state.security = security.clone();
     state.cluster = server_cluster.clone();
     // The stress runner dials the gRPC listener on loopback.
     *state.grpc_target.lock().unwrap() =
@@ -103,8 +131,13 @@ pub async fn run(config_path: &Path) -> Result<()> {
     // ---- gRPC (§16) -------------------------------------------------------
     let mut grpc_state = ndb_grpc::ServerState::new(Arc::clone(&engine));
     grpc_state.cluster = server_cluster.clone();
+    grpc_state.security = security.clone();
     let grpc_state = Arc::new(grpc_state);
-    let svc = ndb_grpc::services(grpc_state);
+    let svc = ndb_grpc::services(Arc::clone(&grpc_state));
+    // One interceptor for every public service — open mode is a no-op.
+    // ClusterInternal (node-to-node) stays unwrapped; its transport is
+    // intra-cluster and gets service-to-service auth in W3 (mTLS).
+    let authz = ndb_grpc::auth::Authz(grpc_state);
 
     let rest_addr = SocketAddr::new(config.node.listen_address, config.node.rest_port);
     let grpc_addr = SocketAddr::new(config.node.listen_address, config.node.grpc_port);
@@ -128,33 +161,25 @@ pub async fn run(config_path: &Path) -> Result<()> {
         }
     });
 
+    use ndb_grpc::proto::{
+        administration_service_server::AdministrationServiceServer as Admin,
+        cluster_service_server::ClusterServiceServer as Cluster,
+        collection_service_server::CollectionServiceServer as Coll,
+        database_service_server::DatabaseServiceServer as Db,
+        document_service_server::DocumentServiceServer as Doc,
+        index_service_server::IndexServiceServer as Idx,
+        search_service_server::SearchServiceServer as Search,
+        transaction_service_server::TransactionServiceServer as Txn,
+    };
     let grpc_server = tonic::transport::Server::builder()
-        .add_service(
-            ndb_grpc::proto::database_service_server::DatabaseServiceServer::new(svc.database),
-        )
-        .add_service(
-            ndb_grpc::proto::collection_service_server::CollectionServiceServer::new(
-                svc.collection,
-            ),
-        )
-        .add_service(
-            ndb_grpc::proto::document_service_server::DocumentServiceServer::new(svc.document),
-        )
-        .add_service(ndb_grpc::proto::search_service_server::SearchServiceServer::new(svc.search))
-        .add_service(ndb_grpc::proto::index_service_server::IndexServiceServer::new(svc.index))
-        .add_service(
-            ndb_grpc::proto::administration_service_server::AdministrationServiceServer::new(
-                svc.admin,
-            ),
-        )
-        .add_service(
-            ndb_grpc::proto::cluster_service_server::ClusterServiceServer::new(svc.cluster),
-        )
-        .add_service(
-            ndb_grpc::proto::transaction_service_server::TransactionServiceServer::new(
-                svc.transaction,
-            ),
-        );
+        .add_service(Db::with_interceptor(svc.database, authz.clone()))
+        .add_service(Coll::with_interceptor(svc.collection, authz.clone()))
+        .add_service(Doc::with_interceptor(svc.document, authz.clone()))
+        .add_service(Search::with_interceptor(svc.search, authz.clone()))
+        .add_service(Idx::with_interceptor(svc.index, authz.clone()))
+        .add_service(Admin::with_interceptor(svc.admin, authz.clone()))
+        .add_service(Cluster::with_interceptor(svc.cluster, authz.clone()))
+        .add_service(Txn::with_interceptor(svc.transaction, authz));
 
     let grpc_server = if let Some(sc) = &server_cluster {
         grpc_server
@@ -192,16 +217,6 @@ pub async fn run(config_path: &Path) -> Result<()> {
     }
     info!("ndb-server stopped");
     Ok(())
-}
-
-/// Bearer tokens come from the environment — config-file secrets are a
-/// Phase-10 concern (§17). `NDB_AUTH_{READER,WRITER,ADMIN}_TOKEN`.
-fn auth_from_env() -> ndb_rest::auth::AuthConfig {
-    ndb_rest::auth::AuthConfig {
-        reader: std::env::var("NDB_AUTH_READER_TOKEN").ok(),
-        writer: std::env::var("NDB_AUTH_WRITER_TOKEN").ok(),
-        admin: std::env::var("NDB_AUTH_ADMIN_TOKEN").ok(),
-    }
 }
 
 /// Opens (or formats) the data file + WAL and constructs the engine.

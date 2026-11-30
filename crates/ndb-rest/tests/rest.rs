@@ -45,24 +45,87 @@ impl PageIo for MemIo {
 
 struct Env {
     app: Router,
+    engine: Arc<Engine<MemIo>>,
     _tmp: TempDir,
 }
 
 fn env() -> Env {
+    env_with_security(false)
+}
+
+/// `secure` = `security.authentication_enabled` — bootstraps the
+/// `sec:` directory so tests can seed users/roles via `e.engine`.
+fn env_with_security(secure: bool) -> Env {
     let tmp = TempDir::new().unwrap();
     let io = MemIo::default();
     let pm = PageManager::create(io, 4096, 8).unwrap();
     let pool = Arc::new(BufferPool::new(pm, 128 * 4096));
     let (wal, _) = Wal::open(&tmp.path().join("wal"), 0).unwrap();
     let engine = Arc::new(Engine::create(pool, Arc::new(wal), TxnConfig::default()).unwrap());
-    let st = Arc::new(AppState::new(engine));
+    if secure {
+        let dir = ndb_security::Directory::new(&*engine);
+        let mut txn = engine.txns().begin_write().unwrap();
+        dir.bootstrap(&mut txn).unwrap();
+        txn.commit().unwrap();
+    }
+    let mut st = AppState::new(Arc::clone(&engine));
+    if secure {
+        st.security = Some(Arc::new(ndb_security::Security::new()));
+    }
     Env {
-        app: ndb_rest::router(st),
+        app: ndb_rest::router(Arc::new(st)),
+        engine,
         _tmp: tmp,
     }
 }
 
+fn seed_user(e: &Env, name: &str, tenant: &str, pw: Option<&str>, roles: &[&str]) {
+    let dir = ndb_security::Directory::new(&*e.engine);
+    let mut txn = e.engine.txns().begin_write().unwrap();
+    dir.create_user(
+        &mut txn,
+        name,
+        tenant,
+        pw,
+        roles.iter().map(|r| r.to_string()).collect(),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+}
+
+async fn call_auth(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Option<J>,
+    token: Option<&str>,
+) -> (StatusCode, J) {
+    let b = match &body {
+        Some(j) => Body::from(serde_json::to_vec(j).unwrap()),
+        None => Body::empty(),
+    };
+    let mut req = Request::builder()
+        .method(method)
+        .uri(format!("/api/v1{path}"))
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = app.clone().oneshot(req.body(b).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    let j: J = serde_json::from_slice(&bytes).unwrap_or(J::Null);
+    (status, j)
+}
+
 async fn call(app: &Router, method: &str, path: &str, body: Option<J>) -> (StatusCode, J) {
+    call_auth(app, method, path, body, None).await
+}
+
+#[allow(dead_code)]
+async fn call_old(app: &Router, method: &str, path: &str, body: Option<J>) -> (StatusCode, J) {
     let b = match &body {
         Some(j) => Body::from(serde_json::to_vec(j).unwrap()),
         None => Body::empty(),
@@ -359,4 +422,274 @@ async fn error_mapping() {
 
     let (s, _) = call(&e.app, "POST", "/databases", Some(json!({}))).await;
     assert!(s.is_client_error());
+}
+
+// ---- authentication + RBAC (Phase 10, spec §17) ----------------------------
+
+#[tokio::test]
+async fn auth_requires_credentials() {
+    let e = env_with_security(true);
+
+    // No token → 401 on everything except probes + login.
+    let (s, _) = call(&e.app, "GET", "/databases", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call(&e.app, "GET", "/ready", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(
+        &e.app,
+        "POST",
+        "/auth/login",
+        Some(json!({"name": "root", "password": "nope"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Login → session token works; logout revokes it.
+    seed_user(&e, "root", "_ndb", Some("pw"), &["admin"]);
+    let (s, j) = call(
+        &e.app,
+        "POST",
+        "/auth/login",
+        Some(json!({"name": "root", "password": "pw"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let tok = j["token"].as_str().unwrap().to_string();
+    assert_eq!(j["principal"]["roles"], json!(["admin"]));
+
+    let (s, _) = call_auth(&e.app, "GET", "/databases", None, Some(&tok)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, j) = call_auth(&e.app, "POST", "/auth/logout", None, Some(&tok)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j["revoked"], true);
+    let (s, _) = call_auth(&e.app, "GET", "/databases", None, Some(&tok)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn rbac_gates_and_tenant_isolation() {
+    let e = env_with_security(true);
+    seed_user(&e, "root", "_ndb", Some("pw"), &["admin"]);
+    let (_, j) = call(
+        &e.app,
+        "POST",
+        "/auth/login",
+        Some(json!({"name": "root", "password": "pw"})),
+    )
+    .await;
+    let root = j["token"].as_str().unwrap().to_string();
+
+    // Tenant + worker via the admin routes (USER_ADMIN gate).
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/admin/tenants",
+        Some(json!({"name": "acme"})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/admin/users",
+        Some(json!({"name": "w", "tenant": "acme", "password": "pw2",
+                    "roles": ["readWrite"]})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (_, j) = call(
+        &e.app,
+        "POST",
+        "/auth/login",
+        Some(json!({"name": "w", "password": "pw2"})),
+    )
+    .await;
+    let w = j["token"].as_str().unwrap().to_string();
+
+    // readWrite lacks DB_ADMIN — worker cannot create databases…
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/databases",
+        Some(json!({"name": "app"})),
+        Some(&w),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // …so root creates one owned by acme (tenant override).
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/databases",
+        Some(json!({"name": "app", "tenant": "acme"})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    // …and one owned by _ndb — invisible to acme.
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/databases",
+        Some(json!({"name": "secret"})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // Worker sees only the acme-owned db (isolation §17.1).
+    let (s, j) = call_auth(&e.app, "GET", "/databases", None, Some(&w)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j["databases"], json!(["app"]));
+    let (s, _) = call_auth(&e.app, "GET", "/databases/secret", None, Some(&w)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Worker writes + reads its own tenant's db.
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/databases/app/collections",
+        Some(json!({"name": "users"})),
+        Some(&w),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, j) = call_auth(
+        &e.app,
+        "POST",
+        "/collections/app/users/documents",
+        Some(json!({"name": "ada"})),
+        Some(&w),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = j["_id"].as_u64().unwrap();
+    let (s, _) = call_auth(
+        &e.app,
+        "GET",
+        &format!("/collections/app/users/documents/{id}"),
+        None,
+        Some(&w),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // …but admin endpoints deny the worker.
+    let (s, _) = call_auth(&e.app, "GET", "/admin/metrics", None, Some(&w)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn api_key_auth_and_field_rules() {
+    let e = env_with_security(true);
+    seed_user(&e, "root", "_ndb", Some("pw"), &["admin"]);
+    // Role with field-level restrictions (§17.2) seeded via directory —
+    // a role-admin REST surface is a follow-up.
+    {
+        use ndb_security::*;
+        let dir = Directory::new(&*e.engine);
+        let mut txn = e.engine.txns().begin_write().unwrap();
+        dir.put_role(
+            &mut txn,
+            &RoleDef {
+                name: "reports".into(),
+                tenant: "default".into(),
+                privileges: vec![Privilege {
+                    resource: ResourcePattern::Database("app".into()),
+                    actions: Action::READ_ONLY.0,
+                    field_rules: Some(FieldRules {
+                        deny: vec!["ssn".into()],
+                        mask: vec!["salary".into()],
+                    }),
+                }],
+                builtin: false,
+                format_version: SECURITY_FORMAT_VERSION,
+            },
+        )
+        .unwrap();
+        dir.create_user(&mut txn, "ana", "default", None, vec!["reports".into()])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let (_, j) = call(
+        &e.app,
+        "POST",
+        "/auth/login",
+        Some(json!({"name": "root", "password": "pw"})),
+    )
+    .await;
+    let root = j["token"].as_str().unwrap().to_string();
+
+    // Mint an api key for ana via the admin route.
+    let (s, j) = call_auth(
+        &e.app,
+        "POST",
+        "/admin/users/ana/keys",
+        Some(json!({"label": "ci"})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let key = j["api_key"].as_str().unwrap().to_string();
+    assert!(key.starts_with("ndb_"));
+
+    // Root (admin, _ndb tenant) creates + seeds the db directly.
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/databases",
+        Some(json!({"name": "app"})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/databases/app/collections",
+        Some(json!({"name": "emps"})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, j) = call_auth(
+        &e.app,
+        "POST",
+        "/collections/app/emps/documents",
+        Some(json!({"name": "a", "ssn": "999", "salary": 100})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = j["_id"].as_u64().unwrap();
+
+    // Api key authenticates; read allowed (db-scoped reports role)…
+    let (s, j) = call_auth(
+        &e.app,
+        "GET",
+        &format!("/collections/app/emps/documents/{id}"),
+        None,
+        Some(&key),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // …with ssn stripped and salary masked.
+    assert!(j.get("ssn").is_none());
+    assert_eq!(j["salary"], J::Null);
+    assert_eq!(j["name"], "a");
+
+    // …but writes and admin ops are denied.
+    let (s, _) = call_auth(
+        &e.app,
+        "POST",
+        "/collections/app/emps/documents",
+        Some(json!({"name": "b"})),
+        Some(&key),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }

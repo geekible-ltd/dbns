@@ -1,88 +1,65 @@
-//! Bearer-token authentication middleware (spec §15.7, Phase-8 scope).
+//! Authentication middleware (spec §15.7, §17.3).
 //!
-//! Open-access default: when no tokens are configured every request maps to
-//! `Role::Admin` (local/development mode per §15.8). Configured tokens map to
-//! roles; admin endpoints require `Role::Admin` and are audit-logged via
-//! `tracing` (§17.5 groundwork — full audit lands in Phase 10).
+//! `AppState::security` drives behaviour:
+//! - `None` (auth disabled): every request gets the [`OPEN_PRINCIPAL`]
+//!   and `gate` calls short-circuit — local/development mode per §15.8.
+//! - `Some`: `Authorization: Bearer <token>` resolves session tokens
+//!   first, then API keys (hash index), via `ndb_security`. The
+//!   resulting [`Principal`] travels to handlers in request extensions;
+//!   per-route authorisation happens in `AppState::gate`.
+//!
+//! Unauthenticated paths: `/api/v1/{health,ready,auth/login}`.
 
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::Response;
+use ndb_page::PageIo;
+use ndb_security::{Principal, GLOBAL_TENANT};
 use std::sync::Arc;
 
-/// Token → permission mapping. `None` fields = open access for that role.
-#[derive(Debug, Clone, Default)]
-pub struct AuthConfig {
-    /// Read endpoints (GET) — `None` → open.
-    pub reader: Option<String>,
-    /// Write endpoints (POST/PUT/PATCH/DELETE) — `None` → open.
-    pub writer: Option<String>,
-    /// `/admin/*` + cluster endpoints — `None` → open.
-    pub admin: Option<String>,
-}
+use crate::AppState;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Role {
-    Reader,
-    Writer,
-    Admin,
-}
-
-/// Shared auth state injected into the router.
-pub type AuthState = Arc<AuthConfig>;
-
-fn token_role(cfg: &AuthConfig, req: &Request) -> Option<Role> {
-    let hdr = req
-        .headers()
-        .get(AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")?;
-    if cfg.admin.as_deref() == Some(hdr) {
-        Some(Role::Admin)
-    } else if cfg.writer.as_deref() == Some(hdr) {
-        Some(Role::Writer)
-    } else if cfg.reader.as_deref() == Some(hdr) {
-        Some(Role::Reader)
-    } else {
-        None
+/// Synthetic principal used when authentication is disabled — `gate`
+/// never evaluates it (open mode short-circuits).
+pub fn open_principal() -> Principal {
+    Principal {
+        name: "_open".into(),
+        tenant: GLOBAL_TENANT.into(),
+        roles: vec![],
     }
 }
 
-fn required_role(_cfg: &AuthConfig, req: &Request) -> Role {
-    let path = req.uri().path();
-    if path.contains("/admin/") || path.contains("/cluster/") {
-        return Role::Admin;
-    }
-    match req.method().as_str() {
-        "GET" | "HEAD" => Role::Reader,
-        _ => Role::Writer,
-    }
-}
+/// Paths exempt from authentication (probes + login). The middleware
+/// runs inside the `/api/v1` nest — axum strips the nest prefix, so
+/// these are the inner paths.
+const UNAUTHENTICATED: &[&str] = &["/health", "/ready", "/auth/login"];
 
-/// Axum middleware enforcing the token map. Open access when nothing is
-/// configured (§15.8 local/development default).
-pub async fn auth_middleware(
-    State(cfg): State<AuthState>,
-    req: Request,
+/// Axum middleware: resolve the Bearer token to a [`Principal`] and
+/// stash it in request extensions. 401 when auth is on and the token
+/// is missing/unknown — authorization itself is per-handler.
+pub async fn auth_middleware<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let open = cfg.reader.is_none() && cfg.writer.is_none() && cfg.admin.is_none();
-    if open {
+    let Some(sec) = &st.security else {
+        req.extensions_mut().insert(open_principal());
+        return Ok(next.run(req).await);
+    };
+    if UNAUTHENTICATED.contains(&req.uri().path()) {
         return Ok(next.run(req).await);
     }
-    let need = required_role(&cfg, &req);
-    let have = token_role(&cfg, &req).unwrap_or(match need {
-        // reader endpoints stay open unless a reader token is configured.
-        Role::Reader if cfg.reader.is_none() => Role::Reader,
-        _ => return Err(StatusCode::UNAUTHORIZED),
-    });
-    if have < need {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if need == Role::Admin {
-        tracing::info!(path = %req.uri().path(), "admin endpoint accessed (audit)");
-    }
+    let token = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let principal = sec
+        .authenticate_bearer(&st.engine, token)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    req.extensions_mut().insert(principal);
     Ok(next.run(req).await)
 }

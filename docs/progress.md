@@ -344,8 +344,42 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       group (directory is engine-local today); tenant resource-limit
       accounting (limits stored, enforcement pending); `may_admin`
       is coarse (cluster-scope only) pending tenant-admin scoping.
-- [ ] P10-W2 auth integration — REST/gRPC principal resolution
-      (password/API-key/session) + `authorize` gates per handler (§17.3)
+- [x] **P10-W2 auth integration** (§17.3 + §17.2 enforcement):
+      `Security` facade (shared `SessionStore`, `authenticate_bearer`
+      = session → api-key) held as `Option<Arc>` on both server
+      states — `None` = open mode. REST: middleware resolves Bearer →
+      `Principal` in request extensions (exempt `/health`, `/ready`,
+      `/auth/login` — axum nest strips the prefix); every handler
+      gates via `st.gate(principal, Action, db, coll)` — denied =
+      `Err(Security)` → 403, missing/invalid credential → 401.
+      `POST /auth/login` (password → 24h session), `/auth/logout`,
+      `GET/POST /admin/users`, `POST/DELETE /admin/users/{u}/keys`,
+      `GET/POST /admin/tenants` (USER_ADMIN). `create_database`
+      accepts `tenant` override (ADMIN-gated) so cluster admins can
+      create dbs for other tenants; ownership rides the same commit
+      via `set_db_owner`/`remove_db_owner`. `list_databases` filters
+      per READ access (tenant isolation). gRPC: `Authz` interceptor
+      (manual `Clone` — storage `P` isn't `Clone`) wraps all public
+      services via `with_interceptor`; `ClusterInternal` stays open
+      for inter-node traffic (mTLS in W3). Per-RPC `gate` +
+      `principal(&r)` from extensions; `bulk_insert` gates on
+      `x-db`/`x-collection` metadata. Field rules applied at
+      projection on both protocols (`apply_to_json_str` for gRPC's
+      JSON-string docs, `apply_field_rules` for REST objects) — deny
+      strips, mask nulls, dot paths. `NDB_AUTH_*` env-token shim
+      removed (open mode covers dev). Boot: `security.authentication_
+      enabled` → `Directory::bootstrap` + first-boot `root`/`_ndb`/
+      admin user from `NDB_ROOT_PASSWORD` env (warns if enabled with
+      zero users and no password). `ndb.yaml` dev default flipped to
+      `authentication_enabled: false`. Tests: 3 new REST e2e —
+      credentialed login/session/logout, RBAC gates + tenant
+      isolation (worker can't see _ndb-owned db, list filtered,
+      admin 403), api-key auth + field-rule projection. Workspace
+      green (82 binaries), clippy clean.
+      Follow-ups: role CRUD surface (REST admin), gRPC
+      `create_database` tenant field, session replication across
+      nodes (sessions are node-local), login rate-limiting, tenant
+      resource-limit enforcement.
 - [ ] P10-W3 TLS 1.3 both listeners + mTLS hooks (§16.4, §17.4)
 - [ ] P10-W4 encryption at rest — AES-256-GCM pages + WAL, envelope
       keys, rotation, KMS (§17.4, ADR-019)

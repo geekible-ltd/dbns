@@ -13,12 +13,53 @@
 //! once auth needs to be consistent across nodes.
 
 pub mod authz;
+pub mod fields;
 pub mod model;
+pub mod sessions;
 pub mod store;
 
 pub use authz::Access;
+pub use fields::{apply_field_rules, apply_to_json_str};
 pub use model::*;
+pub use sessions::{SessionStore, DEFAULT_SESSION_TTL};
 pub use store::{Directory, DEFAULT_TENANT, GLOBAL_TENANT};
+
+/// The shared authentication surface — one `Arc<Security>` held by
+/// both listeners so a session minted on REST authenticates gRPC too
+/// (spec §17.3). `Option<Arc<Security>>` on the server states:
+/// `None` = open access (`security.authentication_enabled: false`).
+pub struct Security {
+    pub sessions: SessionStore,
+}
+
+impl Security {
+    pub fn new() -> Self {
+        Self {
+            sessions: SessionStore::new(DEFAULT_SESSION_TTL),
+        }
+    }
+
+    /// Resolve a `Bearer` token → principal: session lookup first,
+    /// then the api-key index. `Ok(None)` = unknown credential.
+    pub fn authenticate_bearer<P: ndb_page::PageIo>(
+        &self,
+        engine: &ndb_index::Engine<P>,
+        token: &str,
+    ) -> ndb_common::Result<Option<Principal>> {
+        if let Some(p) = self.sessions.resolve(token) {
+            return Ok(Some(p));
+        }
+        let dir = Directory::new(engine);
+        let txn = dir.read_txn()?;
+        dir.authenticate_api_key(&txn, token)
+    }
+}
+
+impl Default for Security {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(test)]
 mod tests {

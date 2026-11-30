@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 ndb-common = { path = "../ndb-common" }
 ndb-config = { path = "../ndb-config" }
+ndb-security = { path = "../ndb-security" }
 ndb-storage = { path = "../ndb-storage" }
 ndb-page = { path = "../ndb-page" }
 ndb-buffer = { path = "../ndb-buffer" }

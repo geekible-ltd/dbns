@@ -9,6 +9,7 @@ ndb-page = { path = "../ndb-page" }
 ndb-transaction = { path = "../ndb-transaction" }
 ndb-index = { path = "../ndb-index" }
 serde.workspace = true
+serde_json.workspace = true
 bincode = "1"
 argon2 = "0.5"
 sha2 = "0.10"
