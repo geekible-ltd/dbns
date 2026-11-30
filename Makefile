@@ -5,6 +5,10 @@
 #   make ui      — run the Vite dev server only (http://localhost:5173)
 #   make build   — cargo build + UI production build (ui/dist)
 #   make test    — full workspace test suite
+#   make stress  — stress-run a RUNNING server over its own gRPC (:9090);
+#                  polls to completion and prints per-op latency histograms
+#                  (knobs: WORKERS=8 DURATION=15 SEED=500)
+#   make stress-stop — cancel the in-flight run
 #   make check   — clippy -D warnings + fmt --check
 #   make fmt     — cargo fmt
 #   make clean   — cargo clean + UI artifacts
@@ -13,11 +17,15 @@
 # Auth: unset = open access (dev default). Set NDB_AUTH_READER_TOKEN /
 # NDB_AUTH_WRITER_TOKEN / NDB_AUTH_ADMIN_TOKEN to require bearer tokens.
 
-CONFIG ?= ndb.yaml
-CARGO  ?= cargo
-NPM    ?= npm
+CONFIG   ?= ndb.yaml
+CARGO    ?= cargo
+NPM      ?= npm
+REST     ?= http://localhost:8080
+WORKERS  ?= 8
+DURATION ?= 15
+SEED     ?= 500
 
-.PHONY: help dev server ui build test check fmt clean clean-data setup
+.PHONY: help dev server ui build test check fmt clean clean-data setup stress stress-stop
 
 help: ## List targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -51,6 +59,25 @@ ui: ui/node_modules ## Run the UI dev server only
 
 test: ## Run the full workspace test suite
 	$(CARGO) test --workspace
+
+stress: ## Stress-run a running server via its own gRPC (make dev/server first)
+	@echo "stress: workers=$(WORKERS) duration=$(DURATION)s seed=$(SEED) → $(REST)/api/v1/admin/stress"
+	@curl -sf -X POST "$(REST)/api/v1/admin/stress" \
+	  -H 'content-type: application/json' \
+	  -d '{"workers":$(WORKERS),"duration_secs":$(DURATION),"seed_docs":$(SEED)}' \
+	  | python3 -c 'import json,sys; d=json.load(sys.stdin); print("phase:",d.get("phase"))' \
+	  || { echo "stress: cannot reach $(REST) — is the server running?"; exit 1; }
+	@while :; do \
+	  ph=$$(curl -sf "$(REST)/api/v1/admin/stress" \
+	    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase",""))'); \
+	  echo "  phase: $$ph"; \
+	  case "$$ph" in done|failed) break ;; esac; \
+	  sleep 2; \
+	done
+	@curl -sf "$(REST)/api/v1/admin/stress" | python3 -m json.tool
+
+stress-stop: ## Cancel the in-flight stress run
+	@curl -sf -X POST "$(REST)/api/v1/admin/stress/stop" | python3 -m json.tool
 
 check: ## clippy -D warnings + fmt --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
