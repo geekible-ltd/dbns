@@ -26,11 +26,9 @@ use ndb_btree::BTree;
 use ndb_buffer::BufferPool;
 use ndb_page::PageIo;
 use ndb_transaction::TxnManager;
-use openraft::storage::{EntryResponder, RaftStateMachine, RaftSnapshotBuilder};
-use openraft::type_config::alias::{
-    LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
-};
 use openraft::entry::RaftEntry;
+use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
+use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{OptionalSend, Snapshot, SnapshotMeta, StoredMembership};
 
 use crate::store::open_tree;
@@ -42,7 +40,7 @@ const KEY_SNAP_DATA: &[u8] = b"snapdata";
 const KV_PREFIX: u8 = b'k';
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, e.to_string())
+    io::Error::other(e.to_string())
 }
 
 /// Serializable form of the machine's applied position.
@@ -100,7 +98,10 @@ impl<P: PageIo> KvsMachine<P> {
             .collect())
     }
 
-    fn read_applied(&self, txn: &ndb_transaction::Transaction<'_, P>) -> Result<AppliedState, io::Error> {
+    fn read_applied(
+        &self,
+        txn: &ndb_transaction::Transaction<'_, P>,
+    ) -> Result<AppliedState, io::Error> {
         match txn.get_in(&self.tree, KEY_APPLIED).map_err(io_err)? {
             Some(v) => from_bytes(&v),
             None => Ok(AppliedState {
@@ -165,13 +166,15 @@ impl<P: PageIo + Send + Sync + 'static> RaftStateMachine<NdbTypes> for KvsMachin
             return Ok(());
         }
 
-        let mut pending_responses: Vec<(Option<openraft::storage::ApplyResponder<NdbTypes>>, SmResponse)> =
-            Vec::with_capacity(batch.len());
+        let mut pending_responses: Vec<(
+            Option<openraft::storage::ApplyResponder<NdbTypes>>,
+            SmResponse,
+        )> = Vec::with_capacity(batch.len());
         {
             let mut txn = self.txns.begin_write().map_err(io_err)?;
             let mut applied = self.read_applied(&txn)?;
             for (entry, responder) in batch {
-                let log_id = entry.log_id().clone();
+                let log_id = entry.log_id();
                 match entry.payload {
                     openraft::EntryPayload::Blank => {}
                     openraft::EntryPayload::Normal(SmCommand::Put { key, value }) => {
@@ -205,8 +208,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftStateMachine<NdbTypes> for KvsMachin
                         ));
                     }
                     openraft::EntryPayload::Membership(m) => {
-                        applied.membership =
-                            StoredMembership::new(Some(log_id.clone()), m);
+                        applied.membership = StoredMembership::new(Some(log_id), m);
                         if let Some(r) = responder {
                             pending_responses.push((
                                 Some(r),
@@ -263,7 +265,7 @@ impl<P: PageIo + Send + Sync + 'static> RaftStateMachine<NdbTypes> for KvsMachin
             txn.insert_in(&self.tree, &key, &v).map_err(io_err)?;
         }
         let applied = AppliedState {
-            last_applied: meta.last_log_id.clone(),
+            last_applied: meta.last_log_id,
             membership: meta.last_membership.clone(),
         };
         txn.insert_in(&self.tree, KEY_APPLIED, &to_bytes(&applied)?)

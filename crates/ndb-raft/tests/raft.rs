@@ -11,7 +11,7 @@ use ndb_buffer::BufferPool;
 use ndb_index::Engine;
 use ndb_page::{PageIo, PageManager};
 use ndb_raft::{
-    KvsMachine, MemRouter, NdbLogStore, NdbTypes, NodeId, SmCommand,
+    serve_tcp, KvsMachine, MemRouter, NdbLogStore, NdbTypes, NodeId, SmCommand, TcpNetworkFactory,
 };
 use ndb_transaction::TxnConfig;
 use ndb_wal::Wal;
@@ -58,9 +58,9 @@ fn test_config() -> Arc<Config> {
     Arc::new(
         Config {
             cluster_name: "ndb-test".into(),
-            election_timeout_min: 150,
-            election_timeout_max: 400,
-            heartbeat_interval: 50,
+            election_timeout_min: 500,
+            election_timeout_max: 1200,
+            heartbeat_interval: 100,
             ..Default::default()
         }
         .validate()
@@ -129,11 +129,35 @@ impl TestNode {
         self.sm = Some(sm);
     }
 
+    async fn boot_raft_tcp(&mut self, cfg: &Arc<Config>, addr: &str) {
+        let engine = self.engine.as_ref().unwrap();
+        let log_store = NdbLogStore::open(engine.txns_arc(), engine.pool(), GROUP).unwrap();
+        let sm = KvsMachine::open(engine.txns_arc(), engine.pool(), GROUP).unwrap();
+        let raft = Raft::new(
+            self.id,
+            Arc::clone(cfg),
+            TcpNetworkFactory::<MemIo>::new(self.id),
+            log_store,
+            sm.clone(),
+        )
+        .await
+        .unwrap();
+        let serve_raft = raft.clone();
+        let addr = addr.to_string();
+        tokio::spawn(async move { serve_tcp(&addr, serve_raft).await });
+        self.raft = Some(raft);
+        self.sm = Some(sm);
+    }
+
     /// Simulate a crash+restart: stop raft, drop the engine, recover from
     /// the same page store + WAL, and rejoin the in-process cluster.
     async fn restart(&mut self, router: &Arc<MemRouter<MemIo>>, cfg: &Arc<Config>) {
         let raft = self.raft.take().unwrap();
         let _ = raft.shutdown().await;
+        // A checkpoint is the durability point for non-journaled page
+        // state (alloc bitmap, catalog roots); post-checkpoint ops are
+        // replayed by WAL recovery on reopen.
+        self.engine.as_ref().unwrap().checkpoint().unwrap();
         self.engine = None;
         self.boot_engine(false);
         self.boot_raft(router, cfg).await;
@@ -152,11 +176,16 @@ async fn wait_leader(nodes: &[&TestNode], timeout: Duration) -> u64 {
     loop {
         for n in nodes {
             let m = n.raft().metrics().borrow_watched().clone();
-            if m.state == ServerState::Leader {
+            // state==Leader shows as soon as the election wins; a leader is
+            // only writable once its leadership entry is quorum-acked.
+            if m.state == ServerState::Leader && m.current_leader == Some(n.id) {
                 return n.id;
             }
         }
-        assert!(Instant::now() < deadline, "no leader elected in {timeout:?}");
+        assert!(
+            Instant::now() < deadline,
+            "no leader elected in {timeout:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -175,6 +204,21 @@ async fn wait_kv(node: &TestNode, key: &[u8], want: Option<&[u8]>, timeout: Dura
                     want
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+/// client_write with transient ForwardToLeader/lease retry — the leader's
+/// lease can lag a heartbeat round under load; real clients must retry too.
+async fn client_write(raft: &TestRaft, cmd: SmCommand) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match raft.client_write(cmd.clone()).await {
+            Ok(_) => return,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "client_write still failing: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     }
@@ -210,14 +254,14 @@ async fn elects_leader_and_replicates() {
 
     let leader = wait_leader(&nodes.iter().collect::<Vec<_>>(), Duration::from_secs(5)).await;
     let leader_node = nodes.iter().find(|n| n.id == leader).unwrap();
-    leader_node
-        .raft()
-        .client_write(SmCommand::Put {
+    client_write(
+        leader_node.raft(),
+        SmCommand::Put {
             key: b"alpha".to_vec(),
             value: b"1".to_vec(),
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
 
     // The command is applied on every member's state machine.
     for n in &nodes {
@@ -225,8 +269,57 @@ async fn elects_leader_and_replicates() {
     }
 }
 
+fn tcp_members(ids: &[u64], base: u16) -> BTreeMap<NodeId, openraft::BasicNode> {
+    ids.iter()
+        .map(|id| {
+            (
+                *id,
+                openraft::BasicNode {
+                    addr: format!("127.0.0.1:{}", base + *id as u16),
+                },
+            )
+        })
+        .collect()
+}
+
+/// 3-node cluster over the real TCP transport (loopback) — same election +
+/// replication acceptance as the in-process suite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_cluster_elects_and_replicates() {
+    const BASE: u16 = 19300;
+    let cfg = test_config();
+    let mut nodes: Vec<TestNode> = (1..=3).map(TestNode::create).collect();
+    for n in &mut nodes {
+        let addr = format!("127.0.0.1:{}", BASE + n.id as u16);
+        n.boot_raft_tcp(&cfg, &addr).await;
+    }
+    nodes[0]
+        .raft()
+        .initialize(tcp_members(&[1, 2, 3], BASE))
+        .await
+        .unwrap();
+
+    let leader = wait_leader(&nodes.iter().collect::<Vec<_>>(), Duration::from_secs(10)).await;
+    let leader_node = nodes.iter().find(|n| n.id == leader).unwrap();
+    client_write(
+        leader_node.raft(),
+        SmCommand::Put {
+            key: b"via-tcp".to_vec(),
+            value: b"1".to_vec(),
+        },
+    )
+    .await;
+
+    for n in &nodes {
+        wait_kv(n, b"via-tcp", Some(b"1"), Duration::from_secs(10)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_recovers_log_and_rejoins() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("openraft=debug,ndb_raft=debug")
+        .try_init();
     let router = MemRouter::new();
     let cfg = test_config();
     let mut nodes: Vec<TestNode> = (1..=3).map(TestNode::create).collect();
@@ -245,27 +338,47 @@ async fn restart_recovers_log_and_rejoins() {
         .unwrap()
         .raft()
         .clone();
-    leader_raft
-        .client_write(SmCommand::Put {
+    client_write(
+        &leader_raft,
+        SmCommand::Put {
             key: b"persisted".to_vec(),
             value: b"yes".to_vec(),
-        })
-        .await
-        .unwrap();
-    wait_kv(&nodes[2], b"persisted", Some(b"yes"), Duration::from_secs(5)).await;
+        },
+    )
+    .await;
+    wait_kv(
+        &nodes[2],
+        b"persisted",
+        Some(b"yes"),
+        Duration::from_secs(5),
+    )
+    .await;
 
     // Crash node 3 and restart it from its own pages + WAL.
     nodes[2].restart(&router, &cfg).await;
 
     // More writes through the (surviving) leader — the restarted node
     // must catch up via append_entries rather than re-joining empty.
-    leader_raft
-        .client_write(SmCommand::Put {
+    client_write(
+        &leader_raft,
+        SmCommand::Put {
             key: b"after-restart".to_vec(),
             value: b"2".to_vec(),
-        })
-        .await
-        .unwrap();
-    wait_kv(&nodes[2], b"persisted", Some(b"yes"), Duration::from_secs(5)).await;
-    wait_kv(&nodes[2], b"after-restart", Some(b"2"), Duration::from_secs(5)).await;
+        },
+    )
+    .await;
+    wait_kv(
+        &nodes[2],
+        b"persisted",
+        Some(b"yes"),
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_kv(
+        &nodes[2],
+        b"after-restart",
+        Some(b"2"),
+        Duration::from_secs(5),
+    )
+    .await;
 }

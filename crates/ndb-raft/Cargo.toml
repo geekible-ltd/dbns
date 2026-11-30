@@ -24,3 +24,4 @@ ndb-index = { path = "../ndb-index" }
 ndb-wal = { path = "../ndb-wal" }
 ndb-storage = { path = "../ndb-storage" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }

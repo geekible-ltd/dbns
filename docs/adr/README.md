@@ -18,7 +18,7 @@ The spec (§28) pre-allocates this list — add new ADRs beyond ADR-020 as neede
 | ADR-005 | B+Tree primary storage | accepted |
 | ADR-006 | WAL design | accepted |
 | ADR-007 | MVCC and transaction isolation | accepted |
-| ADR-008 | Raft-based replication | proposed |
+| ADR-008 | Raft-based replication | accepted |
 | ADR-009 | Virtual shard architecture | proposed |
 | ADR-010 | Three replicas per shard | proposed |
 | ADR-011 | Inverted index design | accepted |

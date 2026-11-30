@@ -186,10 +186,15 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       optimizer plan cache serving stale literal predicates
 
 ### Phase 9 — distribution (spec §4, §14) — work items
-- [ ] **P9-W1 Consensus substrate** (`ndb-raft`): openraft dependency (§4.2
-      blesses an established impl); RaftStorage adapter over our persistence
-      (log store + state machine); in-process + TCP transports; a
-      cluster-level Raft group replicating cluster metadata
+- [x] **P9-W1 Consensus substrate** (`ndb-raft`): openraft 0.10 + `NdbTypes`
+      config; `NdbLogStore` (RaftLogStorage/Reader — log, vote, purge markers
+      in dedicated engine B+Trees, `IOFlushed` on txn commit); `KvsMachine`
+      state machine (applied-id + membership persisted with data, streamed
+      apply, snapshot via `Cursor<Vec<u8>>`); `MemRouter` in-process +
+      framed-bincode TCP (`TcpNet`/`serve_tcp`) transports; `RaftNode`
+      per-group bootstrap. Tests: 3-node election + replication over both
+      transports, crash→checkpoint→WAL-recovery→rejoin. ADR-008.
+      Replicating cluster metadata itself lands in P9-W2.
 - [ ] **P9-W2 Cluster metadata + membership** (§4.4): ClusterMetadata state
       machine (cluster id, node ids/addresses, health, shard membership,
       leaders, replica placement, config + metadata versions); node

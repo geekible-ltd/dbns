@@ -9,6 +9,14 @@ architectural decisions. This file is a working summary, not a replacement.
 
 ## Current state
 
+Phase 9 P9-W1 complete — consensus substrate (see `docs/progress.md`,
+ADR-008):
+- `ndb-raft` — openraft 0.10 adapter over our persistence: `NdbLogStore`
+  (log/vote/purge in dedicated engine B+Trees), `KvsMachine` SM (applied
+  state + snapshots persisted with data), `MemRouter` + framed-bincode TCP
+  transports, `RaftNode` per-group bootstrap. 3-node election/replication
+  + WAL-recovery-rejoin tests green.
+
 Phase 8 complete — API surface (see `docs/progress.md`, ADR-017):
 - `ndb-rest` (axum): `/api/v1` — db/collection/document CRUD + bulk,
   find/aggregate, text/vector/hybrid search, index admin, EXPLAIN,

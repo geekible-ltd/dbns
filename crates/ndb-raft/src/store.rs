@@ -28,9 +28,9 @@ use ndb_buffer::BufferPool;
 use ndb_common::ids::PageId;
 use ndb_page::PageIo;
 use ndb_transaction::TxnManager;
-use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
-use openraft::storage::{IOFlushed, LogState, RaftLogStorage};
 use openraft::entry::RaftEntry;
+use openraft::storage::{IOFlushed, LogState, RaftLogStorage};
+use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 use openraft::{OptionalSend, RaftLogReader};
 
 use crate::types::{from_bytes, to_bytes, NdbTypes};
@@ -48,7 +48,7 @@ fn log_key(index: u64) -> [u8; 9] {
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, e.to_string())
+    io::Error::other(e.to_string())
 }
 
 /// Opens (creating on first use) a dedicated btree for a raft group and
@@ -64,13 +64,9 @@ pub(crate) fn open_tree<P: PageIo>(
     let tree = match txn.get(&key)? {
         Some(root) => BTree::open(
             Arc::clone(pool),
-            PageId::new(u64::from_be_bytes(
-                root[..8]
-                    .try_into()
-                    .map_err(|_| ndb_common::error::Error::Corruption(
-                        "raft tree root key malformed".into(),
-                    ))?,
-            )),
+            PageId::new(u64::from_be_bytes(root[..8].try_into().map_err(|_| {
+                ndb_common::error::Error::Corruption("raft tree root key malformed".into())
+            })?)),
         )?,
         None => {
             let t = BTree::create(Arc::clone(pool))?;
@@ -118,7 +114,10 @@ pub struct NdbLogReader<P: PageIo> {
 }
 
 impl<P: PageIo + Send + Sync + 'static> RaftLogReader<NdbTypes> for NdbLogReader<P> {
-    async fn try_get_log_entries<RB>(&mut self, range: RB) -> Result<Vec<EntryOf<NdbTypes>>, io::Error>
+    async fn try_get_log_entries<RB>(
+        &mut self,
+        range: RB,
+    ) -> Result<Vec<EntryOf<NdbTypes>>, io::Error>
     where
         RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
     {
@@ -185,7 +184,10 @@ impl<P: PageIo + Send + Sync + 'static> RaftLogStorage<NdbTypes> for NdbLogStore
         txn.commit().map_err(io_err)
     }
 
-    async fn save_committed(&mut self, committed: Option<LogIdOf<NdbTypes>>) -> Result<(), io::Error> {
+    async fn save_committed(
+        &mut self,
+        committed: Option<LogIdOf<NdbTypes>>,
+    ) -> Result<(), io::Error> {
         let mut txn = self.txns.begin_write().map_err(io_err)?;
         match committed {
             Some(id) => txn
@@ -228,7 +230,10 @@ impl<P: PageIo + Send + Sync + 'static> RaftLogStorage<NdbTypes> for NdbLogStore
         Ok(())
     }
 
-    async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<NdbTypes>>) -> Result<(), io::Error> {
+    async fn truncate_after(
+        &mut self,
+        last_log_id: Option<LogIdOf<NdbTypes>>,
+    ) -> Result<(), io::Error> {
         let mut txn = self.txns.begin_write().map_err(io_err)?;
         let floor = last_log_id.map(|l| l.index).unwrap_or(0);
         let doomed: Vec<[u8; 9]> = txn

@@ -26,7 +26,7 @@ use ndb_page::PageIo;
 use ndb_transaction::TxnManager;
 use openraft::{Config, Raft};
 
-pub use net::{MemNetworkFactory, MemRouter, TcpNetworkFactory};
+pub use net::{serve_tcp, MemNetworkFactory, MemRouter, TcpNetworkFactory};
 pub use sm::KvsMachine;
 pub use store::NdbLogStore;
 pub use types::{NdbRaft, NdbTypes, Node, NodeId, SmCommand, SmResponse};
@@ -50,9 +50,9 @@ impl<P: PageIo + Send + Sync + 'static> RaftNode<P> {
         router: Arc<MemRouter<P>>,
         config: Arc<Config>,
     ) -> Result<Self, openraft::error::Fatal<NdbTypes>> {
-        let log_store = NdbLogStore::open(Arc::clone(&txns), pool, group)
-            .map_err(|e| fatal_storage(e))?;
-        let state_machine = KvsMachine::open(txns, pool, group).map_err(|e| fatal_storage(e))?;
+        let log_store =
+            NdbLogStore::open(Arc::clone(&txns), pool, group).map_err(fatal_storage)?;
+        let state_machine = KvsMachine::open(txns, pool, group).map_err(fatal_storage)?;
         let raft = Raft::new(
             node_id,
             config,
@@ -74,6 +74,6 @@ fn fatal_storage(e: ndb_common::Error) -> openraft::error::Fatal<NdbTypes> {
     openraft::error::Fatal::StorageError(openraft::StorageError::from_io_error(
         openraft::ErrorSubject::Store,
         openraft::ErrorVerb::Write,
-        std::io::Error::new(std::io::ErrorKind::Other, e.to_string()),
+        std::io::Error::other(e.to_string()),
     ))
 }

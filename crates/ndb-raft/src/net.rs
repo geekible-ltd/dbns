@@ -18,17 +18,15 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use ndb_page::PageIo;
-use openraft::type_config::alias::{
-    CommittedLeaderIdOf, MembershipOf, SnapshotOf, VoteOf,
-};
 use openraft::error::{
-    NetworkError, ReplicationClosed, RPCError, StreamingError, Timeout, Unreachable,
+    NetworkError, RPCError, ReplicationClosed, StreamingError, Timeout, Unreachable,
 };
 use openraft::network::{RPCOption, RPCTypes, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
     VoteResponse,
 };
+use openraft::type_config::alias::{CommittedLeaderIdOf, MembershipOf, SnapshotOf, VoteOf};
 use openraft::{OptionalSend, Snapshot, SnapshotMeta};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -157,15 +155,10 @@ impl<P: PageIo + Send + Sync + 'static> RaftNetworkV2<NdbTypes> for MemNet<P> {
         rpc: AppendEntriesRequest<NdbTypes>,
         _option: RPCOption,
     ) -> Result<AppendResult<NdbTypes>, RPCError<NdbTypes>> {
-        eprintln!("->append {} ({} entries)", self.target, rpc.entries.len());
         let raft = self.raft().await?;
-        match raft.append_entries(rpc).await {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                eprintln!("mem append to {} failed: {e}", self.target);
-                Err(Unreachable::<NdbTypes>::from_string(format!("{e}")).into())
-            }
-        }
+        raft.append_entries(rpc)
+            .await
+            .map_err(|e| Unreachable::<NdbTypes>::from_string(format!("{e}")).into())
     }
 
     async fn vote(
@@ -173,7 +166,6 @@ impl<P: PageIo + Send + Sync + 'static> RaftNetworkV2<NdbTypes> for MemNet<P> {
         rpc: VoteRequest<NdbTypes>,
         _option: RPCOption,
     ) -> Result<VoteResponse<NdbTypes>, RPCError<NdbTypes>> {
-        eprintln!("->vote {}", self.target);
         let raft = self.raft().await?;
         raft.vote(rpc)
             .await
@@ -282,9 +274,7 @@ impl RaftNetworkV2<NdbTypes> for TcpNet {
             .await?
         {
             RaftResponse::Append(Ok(wire)) => Ok(wire.map_err(Into::into)),
-            RaftResponse::Append(Err(e)) => {
-                Err(Unreachable::<NdbTypes>::from_string(e).into())
-            }
+            RaftResponse::Append(Err(e)) => Err(Unreachable::<NdbTypes>::from_string(e).into()),
             _ => Err(NetworkError::from_string("unexpected response type").into()),
         }
     }
@@ -299,9 +289,7 @@ impl RaftNetworkV2<NdbTypes> for TcpNet {
             .await?
         {
             RaftResponse::Vote(Ok(resp)) => Ok(resp),
-            RaftResponse::Vote(Err(e)) => {
-                Err(Unreachable::<NdbTypes>::from_string(e).into())
-            }
+            RaftResponse::Vote(Err(e)) => Err(Unreachable::<NdbTypes>::from_string(e).into()),
             _ => Err(NetworkError::from_string("unexpected response type").into()),
         }
     }
