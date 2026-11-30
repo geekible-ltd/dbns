@@ -37,7 +37,7 @@ pub mod server;
 pub mod transfer;
 
 pub use coord::{ShardPeer, ShardReader};
-pub use transfer::{ShardMover, TransferPhase, TransferRecord};
+pub use transfer::{ShardAdminOps, ShardMover, TransferPhase, TransferRecord};
 
 pub use server::{ClusterBoot, InternalSvc, PeerTls, ServerCluster};
 pub use shard::{place_vshards, shard_group, Partitioner, ShardGroups, ShardWriter, ShardingSpec};
@@ -431,6 +431,21 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
         self.mutate_meta(|m| {
             if let Some(n) = m.nodes.get_mut(&id) {
                 n.state = NodeState::Down;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record a node as `Leaving` — drops it out of every desired
+    /// shard placement, so a subsequent rebalance migrates its
+    /// vshards elsewhere (the drain step of §4.5 node decommission).
+    /// Membership itself is removed by [`Cluster::remove_member`]
+    /// once the drain has run.
+    pub async fn mark_leaving(&self, id: NodeId) -> Result<()> {
+        self.mutate_meta(|m| {
+            if let Some(n) = m.nodes.get_mut(&id) {
+                n.state = NodeState::Leaving;
             }
             Ok(())
         })

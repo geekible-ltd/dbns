@@ -15,7 +15,7 @@
 //! A peer that can't be reached returns [`unreachable`] — the
 //! coordinator treats it as "not hosting" and tries the next replica.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -161,6 +161,29 @@ impl PeerClients {
             .await
             .map(|r| r.into_inner())
             .map_err(|e| unreachable(self.self_id, e))
+    }
+
+    /// `ShardAdmin` at the peer — shard lifecycle/membership ops a
+    /// remote [`crate::transfer::ShardMover`] drives during transfer
+    /// and rebalance. An empty `resp.error` is success.
+    pub async fn shard_admin(
+        &self,
+        grpc_addr: &str,
+        node: NodeId,
+        req: ShardAdminReq,
+    ) -> Result<()> {
+        let ch = self.channel(grpc_addr).await?;
+        let mut cli = cluster_internal_client::ClusterInternalClient::new(ch);
+        let resp = cli
+            .shard_admin(req)
+            .await
+            .map_err(|e| unreachable(node, e))?
+            .into_inner();
+        if resp.error.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Cluster(format!("shard admin on {node}: {}", resp.error)))
+        }
     }
 }
 
@@ -343,5 +366,142 @@ impl RemotePeer {
             .channel(&self.grpc_addr)
             .await
             .map_err(|e| unreachable(self.node_id, e))
+    }
+}
+
+/// §4.5 transfer/rebalance — the remote half of [`ShardAdminOps`]:
+/// every op is one `ClusterInternal::ShardAdmin` call against the
+/// peer, which runs it on its local `ShardGroups`.
+#[async_trait::async_trait]
+impl crate::transfer::ShardAdminOps for RemotePeer {
+    fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    async fn open_shard(&self, db: &str, collection: &str, vshard: u32) -> Result<()> {
+        self.clients
+            .shard_admin(
+                &self.grpc_addr,
+                self.node_id,
+                ShardAdminReq {
+                    db: db.to_string(),
+                    collection: collection.to_string(),
+                    vshard,
+                    op: ShardOp::ShardOpen as i32,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    async fn close_shard(&self, db: &str, collection: &str, vshard: u32) -> Result<()> {
+        self.clients
+            .shard_admin(
+                &self.grpc_addr,
+                self.node_id,
+                ShardAdminReq {
+                    db: db.to_string(),
+                    collection: collection.to_string(),
+                    vshard,
+                    op: ShardOp::ShardClose as i32,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    async fn is_leader(&self, db: &str, collection: &str, vshard: u32) -> bool {
+        self.clients
+            .shard_status(
+                &self.grpc_addr,
+                self.node_id,
+                &Self::group(db, collection, vshard),
+            )
+            .await
+            .ok()
+            .filter(|s| s.found)
+            .map(|s| s.state == "Leader")
+            .unwrap_or(false)
+    }
+
+    async fn add_learner(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        target: NodeId,
+        raft_addr: &str,
+        retain: bool,
+    ) -> Result<()> {
+        self.clients
+            .shard_admin(
+                &self.grpc_addr,
+                self.node_id,
+                ShardAdminReq {
+                    db: db.to_string(),
+                    collection: collection.to_string(),
+                    vshard,
+                    op: ShardOp::AddLearner as i32,
+                    learner_id: target,
+                    learner_addr: raft_addr.to_string(),
+                    retain,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    async fn add_voters(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        voters: &BTreeMap<NodeId, String>,
+        retain: bool,
+    ) -> Result<()> {
+        self.clients
+            .shard_admin(
+                &self.grpc_addr,
+                self.node_id,
+                ShardAdminReq {
+                    db: db.to_string(),
+                    collection: collection.to_string(),
+                    vshard,
+                    op: ShardOp::AddVoters as i32,
+                    voters: voters
+                        .iter()
+                        .map(|(&id, addr)| ShardVoter {
+                            id,
+                            raft_addr: addr.clone(),
+                        })
+                        .collect(),
+                    retain,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    async fn remove_nodes(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        remove: &[NodeId],
+    ) -> Result<()> {
+        self.clients
+            .shard_admin(
+                &self.grpc_addr,
+                self.node_id,
+                ShardAdminReq {
+                    db: db.to_string(),
+                    collection: collection.to_string(),
+                    vshard,
+                    op: ShardOp::RemoveNodes as i32,
+                    remove_ids: remove.to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await
     }
 }

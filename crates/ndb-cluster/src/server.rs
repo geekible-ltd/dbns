@@ -37,6 +37,7 @@ use tokio::sync::Mutex;
 use crate::coord::{PeerRead, ShardPeer, ShardReader};
 use crate::remote::{PeerClients, RemotePeer};
 use crate::shard::{place_vshards, shard_group, ShardingSpec};
+use crate::transfer::{ShardMover, TransferRecord};
 use crate::{Cluster, ClusterMetadata, NodeInfo, NodeState, ShardGroups, GROUP, META_KEY};
 
 fn err(e: impl std::fmt::Display) -> Error {
@@ -71,6 +72,11 @@ pub struct ClusterBoot {
     pub replication_factor: u8,
     /// Peer transport TLS — `None` = plaintext.
     pub peer_tls: Option<PeerTls>,
+    /// Seconds between automatic placement audits — the meta leader
+    /// resumes in-flight transfers and rebalances collections whose
+    /// replica sets diverge from `place_vshards`. `0` disables the
+    /// periodic drive (manual `rebalance` still works).
+    pub rebalance_interval_secs: u64,
 }
 
 enum WriteFail {
@@ -89,6 +95,11 @@ pub struct ServerCluster<P: PageIo + Send + Sync + 'static> {
     clients: Arc<PeerClients>,
     pub(crate) boot: ClusterBoot,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serializes shard moves — manual `rebalance`/`move_shard`, the
+    /// periodic auto-drive, and `drain_node` all take this so only
+    /// one transfer sequence runs at a time on the coordinator.
+    rebalance_lock: Mutex<()>,
+    rebalancer: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl<P: PageIo + Send + Sync + 'static> ServerCluster<P> {
@@ -161,12 +172,15 @@ impl<P: PageIo + Send + Sync + 'static> ServerCluster<P> {
             }),
             boot,
             watcher: Mutex::new(None),
+            rebalance_lock: Mutex::new(()),
+            rebalancer: Mutex::new(None),
         });
 
         if !this.boot.seeds.is_empty() {
             this.join_via_seeds().await?;
         }
         this.spawn_watcher().await;
+        this.spawn_rebalancer().await;
         Ok(this)
     }
 
@@ -250,6 +264,136 @@ impl<P: PageIo + Send + Sync + 'static> ServerCluster<P> {
             }
         }
         Ok(())
+    }
+
+    // ── transfer + rebalance (§4.5, Phase 11) ────────────────────────
+
+    /// The peer list for shard administration: local handles for self,
+    /// `RemotePeer`s (ClusterInternal gRPC) for every other member
+    /// with an advertised address — same shape as `peers()` for reads.
+    async fn admin_peers(&self) -> Result<Vec<Arc<dyn crate::ShardAdminOps>>> {
+        let meta = self.cluster.metadata()?;
+        let mut out: Vec<Arc<dyn crate::ShardAdminOps>> = Vec::new();
+        for (&nid, info) in &meta.nodes {
+            if nid == self.id {
+                out.push(Arc::new(ShardPeer {
+                    node_id: nid,
+                    engine: Arc::clone(&self.engine),
+                    shards: Arc::clone(&self.shards),
+                }));
+            } else if let Some(addr) = &info.grpc_addr {
+                out.push(Arc::new(RemotePeer::new(
+                    nid,
+                    addr.clone(),
+                    Arc::clone(&self.clients),
+                )));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Recompute desired placement for `db/collection` over Active
+    /// nodes and move diverging vshards — serialized against every
+    /// other transfer driver by `rebalance_lock`.
+    pub async fn rebalance(&self, db: &str, collection: &str) -> Result<u32> {
+        let _g = self.rebalance_lock.lock().await;
+        let peers = self.admin_peers().await?;
+        let mover = ShardMover::new(&self.cluster, &peers);
+        mover.rebalance(db, collection).await
+    }
+
+    /// `rebalance` across every sharded collection; also resumes any
+    /// transfer records left in-flight by a crashed coordinator.
+    /// Returns total moves made.
+    pub async fn rebalance_all(&self) -> Result<u32> {
+        let _g = self.rebalance_lock.lock().await;
+        let peers = self.admin_peers().await?;
+        let mover = ShardMover::new(&self.cluster, &peers);
+        // Crash-resume first: in-flight records must finish before
+        // new moves start (the recorded phases are the breadcrumbs).
+        let pending: Vec<(String, TransferRecord)> = self
+            .cluster
+            .metadata()?
+            .transfers
+            .iter()
+            .map(|(k, r)| (k.clone(), r.clone()))
+            .collect();
+        for (key, rec) in pending {
+            let Some((db, coll)) = key.split_once('/') else {
+                continue;
+            };
+            mover.resume_transfer(db, coll, rec.vshard).await?;
+        }
+        let colls: Vec<String> = self.cluster.metadata()?.shards.keys().cloned().collect();
+        let mut moves = 0;
+        for key in colls {
+            let Some((db, coll)) = key.split_once('/') else {
+                continue;
+            };
+            moves += mover.rebalance(db, coll).await?;
+        }
+        Ok(moves)
+    }
+
+    /// Explicit single-shard move — operator control via
+    /// `POST /admin/cluster/move`.
+    pub async fn move_shard(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        from: NodeId,
+        to: NodeId,
+    ) -> Result<()> {
+        let _g = self.rebalance_lock.lock().await;
+        let peers = self.admin_peers().await?;
+        let mover = ShardMover::new(&self.cluster, &peers);
+        mover.move_shard(db, collection, vshard, from, to).await
+    }
+
+    /// §4.5 decommission: drop `id` from Active (no longer a placement
+    /// target) then move every vshard it hosted. The node's cluster
+    /// membership is untouched — `remove_member` retires it after the
+    /// drain completes.
+    pub async fn drain_node(&self, id: NodeId) -> Result<u32> {
+        self.cluster.mark_leaving(id).await?;
+        self.rebalance_all().await
+    }
+
+    /// In-flight transfer records — `GET /admin/cluster/transfers`.
+    pub fn transfers(&self) -> Vec<(String, TransferRecord)> {
+        self.cluster
+            .metadata()
+            .map(|m| {
+                m.transfers
+                    .iter()
+                    .map(|(k, r)| (k.clone(), r.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Periodic placement audit — only the meta leader drives, so the
+    /// cluster self-heals after joins/leaves/failover without an
+    /// operator. `rebalance_interval_secs == 0` disables the loop.
+    async fn spawn_rebalancer(self: &Arc<Self>) {
+        let interval = self.boot.rebalance_interval_secs;
+        if interval == 0 {
+            return;
+        }
+        let me = Arc::clone(self);
+        let h = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(interval)).await;
+                if me.cluster.leader() != Some(me.id) {
+                    continue; // only the meta leader coordinates moves
+                }
+                if let Err(e) = me.rebalance_all().await {
+                    tracing::debug!(error = %e, "auto-rebalance pass");
+                }
+            }
+        });
+        *self.rebalancer.lock().await = Some(h);
     }
 
     // ── routing facts ────────────────────────────────────────────────
@@ -668,6 +812,7 @@ impl<P: PageIo + Send + Sync + 'static> ServerCluster<P> {
             "shards": meta.as_ref().map(|m| m.shards.iter().map(|(k, s)| serde_json::json!({
                 "collection": k, "vshards": s.vshard_count,
                 "replication_factor": s.replication_factor,
+                "replicas": s.replicas,
             })).collect::<Vec<_>>()),
             "transfers": meta.as_ref().map(|m| m.transfers.len()),
         })
@@ -675,6 +820,9 @@ impl<P: PageIo + Send + Sync + 'static> ServerCluster<P> {
 
     /// Best-effort shutdown — close shard groups + the meta group.
     pub async fn shutdown(&self) {
+        if let Some(h) = self.rebalancer.lock().await.take() {
+            h.abort();
+        }
         let _ = self.shards.close_all().await;
         let _ = self.cluster.raft().shutdown().await;
     }
@@ -823,5 +971,78 @@ impl<P: PageIo + Send + Sync + 'static> cluster_internal_server::ClusterInternal
                 error: "no cluster leader known".into(),
             })),
         }
+    }
+
+    /// Shard lifecycle/membership ops on a locally-hosted group —
+    /// the remote half of [`crate::transfer::ShardAdminOps`]: a mover
+    /// on another node drives `open`/`close`/learner/voter changes
+    /// through here during transfer + rebalance (§4.5).
+    async fn shard_admin(
+        &self,
+        request: tonic::Request<ShardAdminReq>,
+    ) -> std::result::Result<tonic::Response<ShardAdminResp>, tonic::Status> {
+        let req = request.into_inner();
+        let (db, coll, v) = (req.db.as_str(), req.collection.as_str(), req.vshard);
+        let sg = &self.0.shards;
+        let r: Result<()> = match ShardOp::try_from(req.op) {
+            Ok(ShardOp::ShardOpen) => {
+                sg.open_one(Arc::clone(&self.0.engine), db, coll, v).await
+            }
+            Ok(ShardOp::ShardClose) => sg.close_shard(db, coll, v).await,
+            Ok(ShardOp::AddLearner) => {
+                sg.add_shard_learner(
+                    db,
+                    coll,
+                    v,
+                    req.learner_id,
+                    ndb_raft::Node {
+                        addr: req.learner_addr,
+                    },
+                    req.retain,
+                )
+                .await
+            }
+            Ok(ShardOp::AddVoters) => {
+                let voters: BTreeMap<NodeId, ndb_raft::Node> = req
+                    .voters
+                    .into_iter()
+                    .map(|n| {
+                        (
+                            n.id,
+                            ndb_raft::Node {
+                                addr: n.raft_addr,
+                            },
+                        )
+                    })
+                    .collect();
+                sg.change_membership(
+                    db,
+                    coll,
+                    v,
+                    openraft::impls::ChangeMembers::AddVoters(voters),
+                    req.retain,
+                )
+                .await
+            }
+            Ok(ShardOp::RemoveNodes) => {
+                let set: std::collections::BTreeSet<NodeId> =
+                    req.remove_ids.into_iter().collect();
+                sg.change_membership(
+                    db,
+                    coll,
+                    v,
+                    openraft::impls::ChangeMembers::Batch(vec![
+                        openraft::impls::ChangeMembers::RemoveVoters(set.clone()),
+                        openraft::impls::ChangeMembers::RemoveNodes(set),
+                    ]),
+                    req.retain,
+                )
+                .await
+            }
+            Err(_) => Err(Error::InvalidInput(format!("bad shard op {}", req.op))),
+        };
+        Ok(tonic::Response::new(ShardAdminResp {
+            error: r.err().map(|e| e.to_string()).unwrap_or_default(),
+        }))
     }
 }

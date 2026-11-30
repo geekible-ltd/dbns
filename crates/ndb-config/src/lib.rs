@@ -93,6 +93,12 @@ pub struct ClusterConfig {
     /// through. Empty (with `enabled`) = bootstrap a new cluster.
     #[serde(default)]
     pub seeds: Vec<String>,
+    /// Seconds between automatic shard-placement audits — the meta
+    /// leader rebalances collections whose replica sets diverge from
+    /// desired placement (§4.5, Phase 11). `0` disables the periodic
+    /// drive; manual `POST /admin/cluster/rebalance` still works.
+    #[serde(default = "default_rebalance_interval")]
+    pub rebalance_interval_seconds: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -275,6 +281,9 @@ const fn default_replication_factor() -> u16 {
 const fn default_virtual_shards() -> u32 {
     256
 }
+const fn default_rebalance_interval() -> u64 {
+    60
+}
 const fn default_page_size() -> u32 {
     16 * 1024
 }
@@ -343,6 +352,7 @@ impl Default for ClusterConfig {
             virtual_shards: default_virtual_shards(),
             enabled: false,
             seeds: Vec::new(),
+            rebalance_interval_seconds: default_rebalance_interval(),
         }
     }
 }

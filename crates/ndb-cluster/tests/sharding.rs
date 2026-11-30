@@ -1150,7 +1150,7 @@ fn f_reuse() -> BTreeMap<String, ndb_document::Value> {
 /// replay, the spec handoff is atomic, the old replica's group closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shard_transfer_moves_ownership() {
-    use ndb_cluster::{ShardMover, ShardPeer, ShardWriter};
+    use ndb_cluster::{ShardAdminOps, ShardMover, ShardPeer, ShardWriter};
     use ndb_common::ids::DocumentId;
     use ndb_document::{Document, Value};
 
@@ -1175,12 +1175,14 @@ async fn shard_transfer_moves_ownership() {
         .unwrap();
     let to_node = nodes.iter().find(|n| n.id == to).unwrap();
 
-    let peers: Vec<ShardPeer<MemIo>> = nodes
+    let peers: Vec<Arc<dyn ShardAdminOps>> = nodes
         .iter()
-        .map(|n| ShardPeer {
-            node_id: n.id,
-            engine: Arc::clone(n.engine()),
-            shards: Arc::clone(n.shards.as_ref().unwrap()),
+        .map(|n| {
+            Arc::new(ShardPeer {
+                node_id: n.id,
+                engine: Arc::clone(n.engine()),
+                shards: Arc::clone(n.shards.as_ref().unwrap()),
+            }) as Arc<dyn ShardAdminOps>
         })
         .collect();
     let mover = ShardMover::new(nodes[0].cluster(), &peers);
@@ -1243,7 +1245,7 @@ async fn shard_transfer_moves_ownership() {
 /// vshard replicas onto it — sequential, spec-exact, resumable-safe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shard_rebalance_redistributes() {
-    use ndb_cluster::{ShardMover, ShardPeer};
+    use ndb_cluster::{ShardAdminOps, ShardMover, ShardPeer};
     use ndb_common::ids::DocumentId;
     use ndb_document::{Document, Value};
 
@@ -1271,12 +1273,14 @@ async fn shard_rebalance_redistributes() {
     )));
     nodes.push(n4);
 
-    let peers: Vec<ShardPeer<MemIo>> = nodes
+    let peers: Vec<Arc<dyn ShardAdminOps>> = nodes
         .iter()
-        .map(|n| ShardPeer {
-            node_id: n.id,
-            engine: Arc::clone(n.engine()),
-            shards: Arc::clone(n.shards.as_ref().unwrap()),
+        .map(|n| {
+            Arc::new(ShardPeer {
+                node_id: n.id,
+                engine: Arc::clone(n.engine()),
+                shards: Arc::clone(n.shards.as_ref().unwrap()),
+            }) as Arc<dyn ShardAdminOps>
         })
         .collect();
     let mover = ShardMover::new(nodes[0].cluster(), &peers);
@@ -1336,7 +1340,7 @@ async fn shard_rebalance_redistributes() {
 /// drives VoterAdded → SpecUpdated → OldRemoved to completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shard_transfer_resumes_mid_phase() {
-    use ndb_cluster::{ShardMover, ShardPeer, ShardWriter, TransferPhase, TransferRecord};
+    use ndb_cluster::{ShardAdminOps, ShardMover, ShardPeer, ShardWriter, TransferPhase, TransferRecord};
     use ndb_common::ids::DocumentId;
     use ndb_document::{Document, Value};
 
@@ -1356,12 +1360,14 @@ async fn shard_transfer_resumes_mid_phase() {
     let to = (1u64..=3)
         .find(|id| !spec.replicas_of(0).contains(id))
         .unwrap();
-    let peers: Vec<ShardPeer<MemIo>> = nodes
+    let peers: Vec<Arc<dyn ShardAdminOps>> = nodes
         .iter()
-        .map(|n| ShardPeer {
-            node_id: n.id,
-            engine: Arc::clone(n.engine()),
-            shards: Arc::clone(n.shards.as_ref().unwrap()),
+        .map(|n| {
+            Arc::new(ShardPeer {
+                node_id: n.id,
+                engine: Arc::clone(n.engine()),
+                shards: Arc::clone(n.shards.as_ref().unwrap()),
+            }) as Arc<dyn ShardAdminOps>
         })
         .collect();
 

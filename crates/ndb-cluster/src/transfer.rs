@@ -26,13 +26,159 @@ use std::sync::Arc;
 
 use ndb_common::{Error, Result};
 use ndb_page::PageIo;
-use ndb_raft::{NdbRaft, NodeId};
+use ndb_raft::NodeId;
 use openraft::impls::ChangeMembers;
 use openraft::rt::WatchReceiver;
 use serde::{Deserialize, Serialize};
 
 use crate::coord::ShardPeer;
 use crate::{place_vshards, Cluster, NodeState};
+
+/// Peer-side shard administration — the ops [`ShardMover`] performs
+/// during a transfer. [`ShardPeer`] implements it over local handles
+/// (tests + this node's own groups); `remote::RemotePeer` implements
+/// it over `ClusterInternal::ShardAdmin` so a mover on any node can
+/// drive membership changes on peers it cannot reach in-process.
+#[async_trait::async_trait]
+pub trait ShardAdminOps: Send + Sync {
+    fn node_id(&self) -> NodeId;
+    /// Open (create-if-absent) the vshard group locally — the
+    /// pre-join step for a transfer target.
+    async fn open_shard(&self, db: &str, collection: &str, vshard: u32) -> Result<()>;
+    /// Close + unregister the local group — post-transfer cleanup
+    /// on the node the shard moved away from.
+    async fn close_shard(&self, db: &str, collection: &str, vshard: u32) -> Result<()>;
+    /// Is this peer's replica currently the raft leader?
+    async fn is_leader(&self, db: &str, collection: &str, vshard: u32) -> bool;
+    /// Leader-side: add `target` as a learner — blocks until the
+    /// learner has caught up (`retain` keeps it as a voter on
+    /// restart).
+    async fn add_learner(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        target: NodeId,
+        raft_addr: &str,
+        retain: bool,
+    ) -> Result<()>;
+    /// Leader-side: commit `AddVoters` over the full desired set.
+    async fn add_voters(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        voters: &BTreeMap<NodeId, String>,
+        retain: bool,
+    ) -> Result<()>;
+    /// Leader-side: `RemoveVoters`+`RemoveNodes` batch.
+    async fn remove_nodes(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        remove: &[NodeId],
+    ) -> Result<()>;
+}
+
+#[async_trait::async_trait]
+impl<P: PageIo + Send + Sync + 'static> ShardAdminOps for ShardPeer<P> {
+    fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    async fn open_shard(&self, db: &str, collection: &str, vshard: u32) -> Result<()> {
+        self.shards
+            .open_one(Arc::clone(&self.engine), db, collection, vshard)
+            .await
+    }
+
+    async fn close_shard(&self, db: &str, collection: &str, vshard: u32) -> Result<()> {
+        self.shards.close_shard(db, collection, vshard).await
+    }
+
+    async fn is_leader(&self, db: &str, collection: &str, vshard: u32) -> bool {
+        match self.shards.raft(db, collection, vshard).await {
+            Some(r) => r.metrics().borrow_watched().state == openraft::ServerState::Leader,
+            None => false,
+        }
+    }
+
+    async fn add_learner(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        target: NodeId,
+        raft_addr: &str,
+        retain: bool,
+    ) -> Result<()> {
+        self.shards
+            .add_shard_learner(
+                db,
+                collection,
+                vshard,
+                target,
+                ndb_raft::Node {
+                    addr: raft_addr.to_string(),
+                },
+                retain,
+            )
+            .await
+    }
+
+    async fn add_voters(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        voters: &BTreeMap<NodeId, String>,
+        retain: bool,
+    ) -> Result<()> {
+        let voters: BTreeMap<NodeId, ndb_raft::Node> = voters
+            .iter()
+            .map(|(&id, addr)| {
+                (
+                    id,
+                    ndb_raft::Node {
+                        addr: addr.clone(),
+                    },
+                )
+            })
+            .collect();
+        self.shards
+            .change_membership(
+                db,
+                collection,
+                vshard,
+                ChangeMembers::AddVoters(voters),
+                retain,
+            )
+            .await
+    }
+
+    async fn remove_nodes(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        remove: &[NodeId],
+    ) -> Result<()> {
+        let set: std::collections::BTreeSet<NodeId> = remove.iter().copied().collect();
+        self.shards
+            .change_membership(
+                db,
+                collection,
+                vshard,
+                ChangeMembers::Batch(vec![
+                    ChangeMembers::RemoveVoters(set.clone()),
+                    ChangeMembers::RemoveNodes(set),
+                ]),
+                false,
+            )
+            .await
+    }
+}
 
 /// §4.5 transfer lifecycle — CAS-recorded per phase for crash resume.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,23 +207,24 @@ pub struct TransferRecord {
     pub phase: TransferPhase,
 }
 
-/// Drives shard moves and rebalance over the in-process peer set —
-/// the same role [`crate::ShardReader`]/[`crate::ShardWriter`] fill
-/// for reads/writes.
+/// Drives shard moves and rebalance over the peer set — the same role
+/// [`crate::ShardReader`]/[`crate::ShardWriter`] fill for reads/writes.
+/// Peers are [`ShardAdminOps`]: local `ShardPeer`s in tests, remote
+/// `RemotePeer`s (ClusterInternal gRPC) on a real cluster.
 pub struct ShardMover<'a, P: PageIo + Send + Sync + 'static> {
     cluster: &'a Cluster<P>,
-    peers: &'a [ShardPeer<P>],
+    peers: &'a [Arc<dyn ShardAdminOps>],
 }
 
 impl<'a, P: PageIo + Send + Sync + 'static> ShardMover<'a, P> {
-    pub fn new(cluster: &'a Cluster<P>, peers: &'a [ShardPeer<P>]) -> Self {
+    pub fn new(cluster: &'a Cluster<P>, peers: &'a [Arc<dyn ShardAdminOps>]) -> Self {
         Self { cluster, peers }
     }
 
-    fn peer(&self, id: NodeId) -> Result<&ShardPeer<P>> {
+    fn peer(&self, id: NodeId) -> Result<&Arc<dyn ShardAdminOps>> {
         self.peers
             .iter()
-            .find(|p| p.node_id == id)
+            .find(|p| p.node_id() == id)
             .ok_or_else(|| Error::NotFound(format!("no peer for node {id}")))
     }
 
@@ -104,25 +251,22 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardMover<'a, P> {
             .await
     }
 
-    /// The shard's elected leader raft handle among its current
-    /// replica hosts — resolved fresh each phase (the leader may have
-    /// changed between phases).
+    /// The shard's elected leader among its current replica hosts —
+    /// resolved fresh each phase (the leader may have changed between
+    /// phases). Returns the leader's node id; ops then go through
+    /// `peer(leader)` so remote nodes work identically.
     async fn shard_leader(
         &self,
         db: &str,
         collection: &str,
         vshard: u32,
         candidates: &[NodeId],
-    ) -> Result<(NodeId, NdbRaft<P>)> {
+    ) -> Result<NodeId> {
         for _ in 0..60 {
             for &id in candidates {
                 let Ok(p) = self.peer(id) else { continue };
-                let Some(r) = p.shards.raft(db, collection, vshard).await else {
-                    continue;
-                };
-                let m = r.metrics().borrow_watched().clone();
-                if m.state == openraft::ServerState::Leader {
-                    return Ok((id, r));
+                if p.is_leader(db, collection, vshard).await {
+                    return Ok(id);
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -194,34 +338,20 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardMover<'a, P> {
             .shard_map(db, collection)?
             .ok_or_else(|| Error::NotFound(format!("{db}/{collection} is not sharded")))?;
         let current: Vec<NodeId> = spec.replicas_of(v).to_vec();
-        let target = self.peer(rec.to)?;
+        let meta = self.cluster.metadata()?;
+        let addr_of = |id: NodeId| -> String {
+            meta.nodes
+                .get(&id)
+                .map(|n| n.addr.clone())
+                .unwrap_or_else(|| format!("mem://{id}"))
+        };
 
         // ── LearnerJoining → LearnerCaughtUp ──
         if rec.phase == TransferPhase::LearnerJoining {
-            target
-                .shards
-                .open_one(Arc::clone(&target.engine), db, collection, v)
-                .await?;
-            let (_, leader) = self.shard_leader(db, collection, v, &current).await?;
-            let leader_node = leader.metrics().borrow_watched().id;
-            let leader_sg = self.peer(leader_node)?.shards.clone();
-            leader_sg
-                .add_shard_learner(
-                    db,
-                    collection,
-                    v,
-                    rec.to,
-                    ndb_raft::Node {
-                        addr: self
-                            .cluster
-                            .metadata()?
-                            .nodes
-                            .get(&rec.to)
-                            .map(|n| n.addr.clone())
-                            .unwrap_or_else(|| format!("mem://{}", rec.to)),
-                    },
-                    true,
-                )
+            self.peer(rec.to)?.open_shard(db, collection, v).await?;
+            let leader = self.shard_leader(db, collection, v, &current).await?;
+            self.peer(leader)?
+                .add_learner(db, collection, v, rec.to, &addr_of(rec.to), true)
                 .await?;
             rec.phase = TransferPhase::LearnerCaughtUp;
             self.record(&key, Some(rec.clone())).await?;
@@ -229,28 +359,14 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardMover<'a, P> {
 
         // ── LearnerCaughtUp → VoterAdded ──
         if rec.phase == TransferPhase::LearnerCaughtUp {
-            let (_, leader) = self.shard_leader(db, collection, v, &current).await?;
-            let leader_node = leader.metrics().borrow_watched().id;
-            let leader_sg = self.peer(leader_node)?.shards.clone();
-            let mut voters: BTreeMap<NodeId, ndb_raft::Node> = current
+            let leader = self.shard_leader(db, collection, v, &current).await?;
+            let mut voters: BTreeMap<NodeId, String> = current
                 .iter()
-                .map(|id| {
-                    (
-                        *id,
-                        ndb_raft::Node {
-                            addr: format!("mem://{id}"),
-                        },
-                    )
-                })
+                .map(|&id| (id, addr_of(id)))
                 .collect();
-            voters.insert(
-                rec.to,
-                ndb_raft::Node {
-                    addr: format!("mem://{}", rec.to),
-                },
-            );
-            leader_sg
-                .change_membership(db, collection, v, ChangeMembers::AddVoters(voters), false)
+            voters.insert(rec.to, addr_of(rec.to));
+            self.peer(leader)?
+                .add_voters(db, collection, v, &voters, false)
                 .await?;
             rec.phase = TransferPhase::VoterAdded;
             self.record(&key, Some(rec.clone())).await?;
@@ -280,23 +396,12 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardMover<'a, P> {
                 .copied()
                 .chain(std::iter::once(rec.to))
                 .collect();
-            let (_, leader) = self.shard_leader(db, collection, v, &members_now).await?;
-            let leader_node = leader.metrics().borrow_watched().id;
-            let leader_sg = self.peer(leader_node)?.shards.clone();
-            leader_sg
-                .change_membership(
-                    db,
-                    collection,
-                    v,
-                    ChangeMembers::Batch(vec![
-                        ChangeMembers::RemoveVoters(std::collections::BTreeSet::from([rec.from])),
-                        ChangeMembers::RemoveNodes(std::collections::BTreeSet::from([rec.from])),
-                    ]),
-                    false,
-                )
+            let leader = self.shard_leader(db, collection, v, &members_now).await?;
+            self.peer(leader)?
+                .remove_nodes(db, collection, v, &[rec.from])
                 .await?;
             if let Ok(p) = self.peer(rec.from) {
-                p.shards.close_shard(db, collection, v).await?;
+                p.close_shard(db, collection, v).await?;
             }
             rec.phase = TransferPhase::OldRemoved;
             self.record(&key, None).await?; // record dropped — done

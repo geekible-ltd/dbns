@@ -491,9 +491,37 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       catalog) — no extra work. Follow-ups: scheduled backups
       (Phase 11), archive-compression, cross-version restore.
 
-### Phase 11 (not started)
-- [ ] Phase 11 — hardening: rebalancing, backup automation, Ubuntu and
-      Windows production validation, large-dataset testing (spec §18, §23)
+### Phase 11 — production hardening (spec §26) — work items
+- [x] **P11-W1 automatic rebalancing + cluster admin** (§4.5): the
+      P9-W7 `ShardMover` now drives real cross-process moves. New
+      `ShardAdminOps` trait abstracts the mover's peer ops —
+      `ShardPeer` implements it over local `ShardGroups` (tests),
+      `RemotePeer` over the new `ClusterInternal::ShardAdmin` RPC
+      (open/close/add_learner/add_voters/remove_nodes on the peer's
+      local groups). `drive()` now uses the node's real raft addr
+      from metadata — voters were getting `mem://` addrs, which only
+      worked in-process. `ServerCluster` gets `admin_peers()` +
+      `rebalance`/`rebalance_all`/`move_shard`/`drain_node`/
+      `transfers`, all serialised by `rebalance_lock`; a periodic
+      task (meta leader only, `cluster.rebalance_interval_seconds`,
+      default 60, 0=off) resumes in-flight transfer records then
+      rebalances diverged collections — joins/leaves/failover
+      self-heal without an operator. `drain_node` = `mark_leaving`
+      (drops the node out of desired placement) + `rebalance_all`;
+      `remove_member` retires membership afterwards. REST
+      `/admin/cluster/{rebalance,move,drain,remove,transfers}` —
+      ADMIN-gated + audited; `/cluster/status` now reports replica
+      sets. e2e `tests/rebalance.rs`: real 4-node — seed-join →
+      auto-rebalance places replicas on node 4 → rf=3 convergence →
+      drain evacuates → docs readable throughout. Follow-up: gRPC
+      admin surface parity, drain+remove as one op.
+- [ ] P11-W2 backup automation — scheduled full/incremental +
+      retention (spec §18)
+- [ ] P11-W3 operational metrics — §24 families through `metrics`
+      facade (storage/WAL/buffer, query, security, distributed)
+- [ ] P11-W4 online index builds — background backfill + progress
+- [ ] P11-W5 benchmarks (Criterion) + operational runbooks
+- [ ] P11-W6 large-dataset validation
 
 ## ADRs written (spec §28)
 - [x] ADR-001 Rust language

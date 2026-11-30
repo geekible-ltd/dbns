@@ -212,6 +212,18 @@ where
         )
         // cluster (§15.6 — single-node stub until Phase 9)
         .route("/cluster/status", get(cluster_status::<P>))
+        // cluster administration (§15.7, Phase 11)
+        .route(
+            "/admin/cluster/rebalance",
+            post(cluster_rebalance::<P>),
+        )
+        .route("/admin/cluster/move", post(cluster_move::<P>))
+        .route("/admin/cluster/drain", post(cluster_drain::<P>))
+        .route("/admin/cluster/remove", post(cluster_remove::<P>))
+        .route(
+            "/admin/cluster/transfers",
+            get(cluster_transfers::<P>),
+        )
         // auth (§17.3) — login is UNAUTHENTICATED-listed
         .route("/auth/login", post(login::<P>))
         .route("/auth/logout", post(logout::<P>))
@@ -1401,6 +1413,145 @@ async fn cluster_status<P: PageIo + Send + Sync + 'static>(
         "node": {"id": "node-1", "role": "leader", "state": "healthy"},
         "nodes": 1, "shards": 0, "replicas": 0, "raft": null,
     })))
+}
+
+// ── cluster administration (§15.7, Phase 11) ─────────────────────────
+
+fn require_cluster<P: PageIo + Send + Sync + 'static>(
+    st: &AppState<P>,
+) -> Result<Arc<ndb_cluster::ServerCluster<P>>, ApiError> {
+    st.cluster.clone().ok_or_else(|| {
+        ApiError::from(Error::InvalidInput("cluster mode is not enabled".into()))
+    })
+}
+
+/// `POST /admin/cluster/rebalance` — body `{db?, collection?}`; absent
+/// scope means "rebalance every sharded collection + resume in-flight
+/// transfers". Returns the number of shard moves performed.
+async fn cluster_rebalance<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    body: Option<Json<J>>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
+    let sc = require_cluster(&st)?;
+    let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let scope = body.get("db").and_then(|d| {
+        body.get("collection")
+            .map(|c| (d.as_str().unwrap_or("").to_string(), c.as_str().unwrap_or("").to_string()))
+    });
+    let moves = match scope {
+        Some((db, coll)) => sc.rebalance(&db, &coll).await,
+        None => sc.rebalance_all().await,
+    }
+    .map_err(ApiError::from)?;
+    st.audit(
+        AuditKind::AdminAction,
+        AuditOutcome::Success,
+        Some(&p.0),
+        "cluster/rebalance",
+        format!("moves:{moves}"),
+    );
+    Ok(Json(json!({"moves": moves})))
+}
+
+/// `POST /admin/cluster/move` — `{db, collection, vshard, from, to}`:
+/// swap one replica for a specific target node.
+async fn cluster_move<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<J>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
+    let sc = require_cluster(&st)?;
+    let db = body["db"].as_str().unwrap_or_default().to_string();
+    let coll = body["collection"].as_str().unwrap_or_default().to_string();
+    let vshard = body["vshard"].as_u64().unwrap_or(0) as u32;
+    let from = body["from"].as_u64().unwrap_or(0);
+    let to = body["to"].as_u64().unwrap_or(0);
+    sc.move_shard(&db, &coll, vshard, from, to)
+        .await
+        .map_err(ApiError::from)?;
+    st.audit(
+        AuditKind::AdminAction,
+        AuditOutcome::Success,
+        Some(&p.0),
+        "cluster/move",
+        format!("{db}/{coll}/v{vshard} {from}->{to}"),
+    );
+    Ok(Json(json!({"moved": true})))
+}
+
+/// `POST /admin/cluster/drain` — `{node_id}`: mark the node Leaving
+/// and move every vshard it hosts to the remaining Active nodes.
+/// Retire membership afterwards via `POST /admin/cluster/remove`.
+async fn cluster_drain<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<J>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
+    let sc = require_cluster(&st)?;
+    let id = body["node_id"]
+        .as_u64()
+        .ok_or_else(|| ApiError::from(Error::InvalidInput("node_id required".into())))?;
+    let moves = sc.drain_node(id).await.map_err(ApiError::from)?;
+    st.audit(
+        AuditKind::AdminAction,
+        AuditOutcome::Success,
+        Some(&p.0),
+        "cluster/drain",
+        format!("node:{id} moves:{moves}"),
+    );
+    Ok(Json(json!({"moves": moves})))
+}
+
+/// `POST /admin/cluster/remove` — `{node_id}`: drop the node from
+/// cluster membership (raft + metadata). Drain it first if it still
+/// hosts shards.
+async fn cluster_remove<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<J>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
+    let sc = require_cluster(&st)?;
+    let id = body["node_id"]
+        .as_u64()
+        .ok_or_else(|| ApiError::from(Error::InvalidInput("node_id required".into())))?;
+    sc.cluster().remove_member(id).await.map_err(ApiError::from)?;
+    st.audit(
+        AuditKind::AdminAction,
+        AuditOutcome::Success,
+        Some(&p.0),
+        "cluster/remove",
+        format!("node:{id}"),
+    );
+    Ok(Json(json!({"removed": id})))
+}
+
+/// `GET /admin/cluster/transfers` — in-flight transfer records with
+/// their CAS-recorded phase (§4.5 crash-resume breadcrumbs).
+async fn cluster_transfers<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::ADMIN, "_ndb", None)?;
+    let sc = require_cluster(&st)?;
+    let transfers: Vec<J> = sc
+        .transfers()
+        .into_iter()
+        .map(|(key, r)| {
+            json!({
+                "key": key,
+                "vshard": r.vshard,
+                "from": r.from,
+                "to": r.to,
+                "phase": format!("{:?}", r.phase),
+            })
+        })
+        .collect();
+    Ok(Json(json!({"transfers": transfers})))
 }
 
 async fn admin_metrics<P: PageIo + Send + Sync + 'static>(

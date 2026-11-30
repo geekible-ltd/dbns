@@ -134,6 +134,7 @@ pub async fn run_opts(config_path: &Path, opts: RunOpts) -> Result<()> {
                     .expect("client_ca required when clustered + TLS"),
                 identity_pem: Some((t.cert_pem.clone(), t.key_pem.clone())),
             }),
+            rebalance_interval_secs: config.cluster.rebalance_interval_seconds,
         };
         let sc = ndb_cluster::ServerCluster::boot(Arc::clone(&engine), boot, raft_cfg).await?;
         info!(node_id, seeds = ?config.cluster.seeds, "cluster enabled — raft meta group + shard watcher live");

@@ -239,6 +239,9 @@ service ClusterInternal {
   rpc ShardStatus(ShardStatusReq) returns (ShardStatusResp);
   // Ask this node to join the cluster (forwarded to the meta leader).
   rpc JoinCluster(JoinClusterReq) returns (JoinClusterResp);
+  // Shard administration on a locally-hosted group — transfer/rebalance
+  // drives membership + lifecycle ops through this (§4.5, Phase 11).
+  rpc ShardAdmin(ShardAdminReq) returns (ShardAdminResp);
 }
 
 message ForwardWriteReq {
@@ -267,3 +270,24 @@ message JoinClusterResp {
   uint64 forward_to_leader = 2;  // 0 = none/err
   string error = 3;
 }
+
+enum ShardOp {
+  SHARD_OPEN = 0;          // open the vshard group locally (learner pre-join)
+  SHARD_CLOSE = 1;         // close + unregister the local group
+  ADD_LEARNER = 2;         // leader-side add_learner (blocks till caught up)
+  ADD_VOTERS = 3;          // leader-side ChangeMembers::AddVoters
+  REMOVE_NODES = 4;        // leader-side RemoveVoters + RemoveNodes batch
+}
+message ShardVoter { uint64 id = 1; string raft_addr = 2; }
+message ShardAdminReq {
+  string db = 1;
+  string collection = 2;
+  uint32 vshard = 3;
+  ShardOp op = 4;
+  uint64 learner_id = 5;         // ADD_LEARNER
+  string learner_addr = 6;       // ADD_LEARNER raft addr
+  repeated ShardVoter voters = 7;  // ADD_VOTERS — full desired voter set
+  repeated uint64 remove_ids = 8;  // REMOVE_NODES
+  bool retain = 9;               // keep logs/snapshot on membership ops
+}
+message ShardAdminResp { string error = 1; }  // empty = ok
