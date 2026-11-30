@@ -32,11 +32,14 @@ use openraft::rt::{Instant as _, WatchReceiver};
 use openraft::Config;
 
 pub mod coord;
+pub mod remote;
+pub mod server;
 pub mod transfer;
 
 pub use coord::{ShardPeer, ShardReader};
 pub use transfer::{ShardMover, TransferPhase, TransferRecord};
 
+pub use server::{ClusterBoot, InternalSvc, ServerCluster};
 pub use shard::{place_vshards, shard_group, Partitioner, ShardGroups, ShardWriter, ShardingSpec};
 
 /// Raft group name + SM key for the cluster-metadata blob.
@@ -104,7 +107,7 @@ pub struct ClusterMetadata {
 }
 
 impl ClusterMetadata {
-    fn new(cluster_id: &str) -> Self {
+    pub(crate) fn new(cluster_id: &str) -> Self {
         Self {
             format_version: META_FORMAT_VERSION,
             cluster_id: cluster_id.to_string(),
@@ -115,7 +118,7 @@ impl ClusterMetadata {
         }
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let meta: Self = from_bytes(bytes).map_err(cluster_err)?;
         if meta.format_version != META_FORMAT_VERSION {
             return Err(Error::Cluster(format!(
@@ -140,10 +143,17 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
         pool: &Arc<BufferPool<P>>,
         router: Arc<MemRouter<P>>,
         config: Arc<Config>,
+        tcp: bool,
     ) -> Result<Self> {
-        let group = RaftNode::open_mem(id, GROUP, txns, pool, router, config)
-            .await
-            .map_err(cluster_err)?;
+        let group = if tcp {
+            RaftNode::open_tcp(id, GROUP, txns, pool, router, config)
+                .await
+                .map_err(cluster_err)?
+        } else {
+            RaftNode::open_mem(id, GROUP, txns, pool, router, config)
+                .await
+                .map_err(cluster_err)?
+        };
         Ok(Self { group, id })
     }
 
@@ -158,7 +168,34 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
         router: Arc<MemRouter<P>>,
         config: Arc<Config>,
     ) -> Result<Self> {
-        let cluster = Self::open(id, txns, pool, router, config).await?;
+        Self::bootstrap(id, info, cluster_id, txns, pool, router, config, false).await
+    }
+
+    /// TCP transport variant of [`Cluster::bootstrap_mem`] (P9-W9).
+    pub async fn bootstrap_tcp(
+        id: NodeId,
+        info: NodeInfo,
+        cluster_id: &str,
+        txns: Arc<TxnManager<P>>,
+        pool: &Arc<BufferPool<P>>,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+    ) -> Result<Self> {
+        Self::bootstrap(id, info, cluster_id, txns, pool, router, config, true).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bootstrap(
+        id: NodeId,
+        info: NodeInfo,
+        cluster_id: &str,
+        txns: Arc<TxnManager<P>>,
+        pool: &Arc<BufferPool<P>>,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+        tcp: bool,
+    ) -> Result<Self> {
+        let cluster = Self::open(id, txns, pool, router, config, tcp).await?;
         let mut members = BTreeMap::new();
         members.insert(id, info.raft_node());
         cluster
@@ -186,7 +223,18 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
         router: Arc<MemRouter<P>>,
         config: Arc<Config>,
     ) -> Result<Self> {
-        Self::open(id, txns, pool, router, config).await
+        Self::open(id, txns, pool, router, config, false).await
+    }
+
+    /// TCP variant of [`Cluster::rejoin_mem`].
+    pub async fn rejoin_tcp(
+        id: NodeId,
+        txns: Arc<TxnManager<P>>,
+        pool: &Arc<BufferPool<P>>,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+    ) -> Result<Self> {
+        Self::open(id, txns, pool, router, config, true).await
     }
 
     /// Boots the group on a node about to join — uninitialized until the
@@ -198,7 +246,18 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
         router: Arc<MemRouter<P>>,
         config: Arc<Config>,
     ) -> Result<Self> {
-        Self::open(id, txns, pool, router, config).await
+        Self::open(id, txns, pool, router, config, false).await
+    }
+
+    /// TCP variant of [`Cluster::join_mem`].
+    pub async fn join_tcp(
+        id: NodeId,
+        txns: Arc<TxnManager<P>>,
+        pool: &Arc<BufferPool<P>>,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+    ) -> Result<Self> {
+        Self::open(id, txns, pool, router, config, true).await
     }
 
     pub fn raft(&self) -> &NdbRaft<P> {
@@ -210,6 +269,18 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
     }
 
     // ── metadata access ─────────────────────────────────────────────
+
+    /// Raw bytes behind [`ClusterMetadata`] — needed by callers that
+    /// run the CAS themselves (server-side meta forwarding, P9-W9).
+    pub fn meta_bytes(&self) -> Result<Option<Vec<u8>>> {
+        self.group.state_machine.get(META_KEY).map_err(cluster_err)
+    }
+
+    /// The group state machine — internal `shard_status` RPCs read the
+    /// applied index from it.
+    pub fn sm(&self) -> &ndb_raft::KvsMachine<P> {
+        &self.group.state_machine
+    }
 
     /// Locally-observed metadata (may lag on followers — fine for
     /// routing display; leader reads are fresh by construction).

@@ -24,7 +24,7 @@ use ndb_page::PageIo;
 use serde::Deserialize;
 
 /// Shared application state.
-pub struct AppState<P: PageIo> {
+pub struct AppState<P: PageIo + Send + Sync + 'static> {
     pub engine: Arc<ndb_index::Engine<P>>,
     pub qe: ndb_aggregation::QueryEngine,
     pub auth: auth::AuthState,
@@ -38,9 +38,12 @@ pub struct AppState<P: PageIo> {
     pub grpc_target: Mutex<Option<String>>,
     /// At most one stress run at a time.
     pub stress: Mutex<Option<Arc<ndb_stress::StressHandle>>>,
+    /// Cluster serving facade — `Some` when `cluster.enabled` (P9-W9).
+    /// Doc ops route through it whenever the collection is sharded.
+    pub cluster: Option<Arc<ndb_cluster::ServerCluster<P>>>,
 }
 
-impl<P: PageIo> AppState<P> {
+impl<P: PageIo + Send + Sync + 'static> AppState<P> {
     pub fn new(engine: Arc<ndb_index::Engine<P>>) -> Self {
         Self {
             engine,
@@ -50,6 +53,7 @@ impl<P: PageIo> AppState<P> {
             started: std::time::Instant::now(),
             grpc_target: Mutex::new(None),
             stress: Mutex::new(None),
+            cluster: None,
         }
     }
 }
@@ -187,7 +191,9 @@ async fn ready() -> &'static str {
 
 // ---- databases (§15.1) ---------------------------------------------------
 
-async fn list_databases<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn list_databases<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let dbs = st.engine.list_databases(&txn).map_err(ApiError::from)?;
     Ok(Json(json!({ "databases": dbs })))
@@ -198,7 +204,7 @@ struct NameBody {
     name: String,
 }
 
-async fn create_database<P: PageIo>(
+async fn create_database<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Json(body): Json<NameBody>,
 ) -> ApiResult<impl IntoResponse> {
@@ -210,7 +216,7 @@ async fn create_database<P: PageIo>(
     Ok((StatusCode::CREATED, Json(json!({ "database": body.name }))))
 }
 
-async fn get_database<P: PageIo>(
+async fn get_database<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path(db): Path<String>,
 ) -> ApiResult<Json<J>> {
@@ -231,7 +237,7 @@ async fn get_database<P: PageIo>(
     Ok(Json(json!({ "database": db, "collections": colls })))
 }
 
-async fn drop_database<P: PageIo>(
+async fn drop_database<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path(db): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
@@ -245,7 +251,7 @@ async fn drop_database<P: PageIo>(
 
 // ---- collections (§15.2) -------------------------------------------------
 
-async fn list_collections<P: PageIo>(
+async fn list_collections<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path(db): Path<String>,
 ) -> ApiResult<Json<J>> {
@@ -266,7 +272,7 @@ struct CollectionBody {
     schema: Option<J>,
 }
 
-async fn create_collection<P: PageIo>(
+async fn create_collection<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path(db): Path<String>,
     Json(body): Json<CollectionBody>,
@@ -275,11 +281,21 @@ async fn create_collection<P: PageIo>(
         Some(j) => schema_from_json(j)?,
         None => Schema::new(),
     };
-    let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
-    st.engine
-        .create_collection(&mut txn, &db, &body.name, schema)
-        .map_err(ApiError::from)?;
-    txn.commit().map_err(ApiError::from)?;
+    {
+        let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
+        st.engine
+            .create_collection(&mut txn, &db, &body.name, schema)
+            .map_err(ApiError::from)?;
+        txn.commit().map_err(ApiError::from)?;
+    }
+    // Cluster mode: every new collection is sharded (P9-W9). The base
+    // collection stays as the catalog/schema record; docs live in the
+    // "{coll}/v{v}" shard collections.
+    if let Some(sc) = &st.cluster {
+        sc.enable_sharding(&db, &body.name)
+            .await
+            .map_err(ApiError::from)?;
+    }
     Ok((
         StatusCode::CREATED,
         Json(json!({ "collection": body.name, "database": db })),
@@ -331,7 +347,7 @@ fn parse_dtype(t: &str) -> ApiResult<ndb_document::DataType> {
     })
 }
 
-async fn collection_details<P: PageIo>(
+async fn collection_details<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
 ) -> ApiResult<Json<J>> {
@@ -342,7 +358,7 @@ async fn collection_details<P: PageIo>(
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError(Error::NotFound(format!("collection '{db}/{coll}'"))))?;
     let m = c.meta();
-    Ok(Json(json!({
+    let mut out = json!({
         "database": db,
         "collection": coll,
         "id": m.id.get(),
@@ -350,13 +366,39 @@ async fn collection_details<P: PageIo>(
         "indexes": m.indexes.iter().map(|i| json!({"name": i.name, "fields": i.fields, "unique": i.unique, "sparse": i.sparse})).collect::<Vec<_>>(),
         "text_indexes": m.text_indexes.iter().map(|i| json!({"name": i.name, "fields": i.fields.iter().map(|f| f.field.clone()).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "vector_indexes": m.vector_indexes.iter().map(|i| json!({"name": i.name, "field": i.field, "dims": i.dims, "metric": i.metric})).collect::<Vec<_>>(),
-    })))
+    });
+    if let Some(sc) = sharded(&st, &db, &coll)
+        && let Ok(Some(spec)) = sc.cluster().shard_map(&db, &coll)
+    {
+        out.as_object_mut().unwrap().insert(
+            "sharding".into(),
+            json!({
+                "vshard_count": spec.vshard_count,
+                "replication_factor": spec.replication_factor,
+                "key_path": spec.key_path,
+            }),
+        );
+    }
+    Ok(Json(out))
 }
 
-async fn drop_collection<P: PageIo>(
+async fn drop_collection<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
+    if sharded(&st, &db, &coll).is_some() {
+        let sc = st.cluster.as_ref().unwrap();
+        let key = format!("{db}/{coll}");
+        sc.mutate_meta(|m| {
+            m.shards.remove(&key);
+            Ok(())
+        })
+        .await
+        .map_err(ApiError::from)?;
+        // TODO(P9-W9): close local shard groups + drop "{coll}/v{v}"
+        // collections once the shards drain — orphaned groups are inert
+        // (no writers) but still hold replicas on disk.
+    }
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     st.engine
         .drop_collection(&mut txn, &db, &coll)
@@ -367,11 +409,15 @@ async fn drop_collection<P: PageIo>(
 
 // ---- documents (§15.3) ---------------------------------------------------
 
-async fn insert_document<P: PageIo>(
+async fn insert_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<impl IntoResponse> {
+    if let Some(sc) = sharded(&st, &db, &coll) {
+        let id = sc.put(&db, &coll, &body).await.map_err(ApiError::from)?;
+        return Ok((StatusCode::CREATED, Json(json!({ "_id": id }))));
+    }
     let doc = djson::doc_from_json(&body).map_err(ApiError::from)?;
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     let mut c = coll_for(&st, &txn, &db, &coll)?;
@@ -380,10 +426,18 @@ async fn insert_document<P: PageIo>(
     Ok((StatusCode::CREATED, Json(json!({ "_id": id.get() }))))
 }
 
-async fn get_document<P: PageIo>(
+async fn get_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll, id)): Path<(String, String, u64)>,
 ) -> ApiResult<Json<J>> {
+    if let Some(sc) = sharded(&st, &db, &coll) {
+        let doc = sc
+            .get(&db, &coll, id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError(Error::NotFound(format!("document {id}"))))?;
+        return Ok(Json(djson::doc_to_json(&doc)));
+    }
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = coll_for(&st, &txn, &db, &coll)?;
     let doc = c
@@ -393,11 +447,17 @@ async fn get_document<P: PageIo>(
     Ok(Json(djson::doc_to_json(&doc)))
 }
 
-async fn replace_document<P: PageIo>(
+async fn replace_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll, id)): Path<(String, String, u64)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    if let Some(sc) = sharded(&st, &db, &coll) {
+        sc.put_with_id(&db, &coll, id, &body)
+            .await
+            .map_err(ApiError::from)?;
+        return Ok(Json(json!({ "_id": id, "replaced": true })));
+    }
     let mut doc = djson::doc_from_json(&body).map_err(ApiError::from)?;
     doc.id = ndb_common::ids::DocumentId::new(id);
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
@@ -408,11 +468,34 @@ async fn replace_document<P: PageIo>(
     Ok(Json(json!({ "_id": id, "replaced": true })))
 }
 
-async fn patch_document<P: PageIo>(
+async fn patch_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll, id)): Path<(String, String, u64)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    if let Some(sc) = sharded(&st, &db, &coll) {
+        let cur = sc
+            .get(&db, &coll, id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError(Error::NotFound(format!("document {id}"))))?;
+        let mut merged = djson::doc_to_json(&cur);
+        let o = body
+            .as_object()
+            .ok_or_else(|| ApiError(Error::InvalidInput("patch body must be object".into())))?;
+        let m = merged
+            .as_object_mut()
+            .ok_or_else(|| ApiError(Error::Internal("doc_to_json shape".into())))?;
+        for (k, v) in o {
+            if k != "_id" {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        sc.put_with_id(&db, &coll, id, &merged)
+            .await
+            .map_err(ApiError::from)?;
+        return Ok(Json(json!({ "_id": id, "patched": true })));
+    }
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     let mut c = coll_for(&st, &txn, &db, &coll)?;
     let did = ndb_common::ids::DocumentId::new(id);
@@ -436,10 +519,17 @@ async fn patch_document<P: PageIo>(
     Ok(Json(json!({ "_id": id, "patched": true })))
 }
 
-async fn delete_document<P: PageIo>(
+async fn delete_document<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll, id)): Path<(String, String, u64)>,
 ) -> ApiResult<impl IntoResponse> {
+    if let Some(sc) = sharded(&st, &db, &coll) {
+        let existed = sc.delete(&db, &coll, id).await.map_err(ApiError::from)?;
+        if !existed {
+            return Err(ApiError(Error::NotFound(format!("document {id}"))));
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     let mut c = coll_for(&st, &txn, &db, &coll)?;
     let existed = c
@@ -455,7 +545,7 @@ async fn delete_document<P: PageIo>(
 /// Bulk operations (§15.3): `{"ops":[{"insert":{doc}},
 /// {"update":{"id":n,"fields":{…}}}, {"delete":{"id":n}}]}` — one
 /// transaction, atomic across the batch.
-async fn bulk_documents<P: PageIo>(
+async fn bulk_documents<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
@@ -464,6 +554,56 @@ async fn bulk_documents<P: PageIo>(
         .get("ops")
         .and_then(J::as_array)
         .ok_or_else(|| ApiError(Error::InvalidInput("bulk body needs 'ops' array".into())))?;
+    if let Some(sc) = sharded(&st, &db, &coll) {
+        // Per-op shard writes — NOT atomic across the batch (shard writes
+        // are independent raft commits; documented limitation).
+        let mut done = 0usize;
+        for op in ops {
+            let o = op
+                .as_object()
+                .ok_or_else(|| ApiError(Error::InvalidInput("bulk op must be object".into())))?;
+            if let Some(d) = o.get("insert") {
+                sc.put(&db, &coll, d).await.map_err(ApiError::from)?;
+            } else if let Some(u) = o.get("update") {
+                let id = u
+                    .get("id")
+                    .and_then(J::as_u64)
+                    .ok_or_else(|| ApiError(Error::InvalidInput("update op needs 'id'".into())))?;
+                let fields = u.get("fields").ok_or_else(|| {
+                    ApiError(Error::InvalidInput("update op needs 'fields'".into()))
+                })?;
+                let cur = sc
+                    .get(&db, &coll, id)
+                    .await
+                    .map_err(ApiError::from)?
+                    .ok_or_else(|| ApiError(Error::NotFound(format!("document {id}"))))?;
+                let mut merged = djson::doc_to_json(&cur);
+                let m = merged
+                    .as_object_mut()
+                    .ok_or_else(|| ApiError(Error::Internal("doc_to_json shape".into())))?;
+                for (k, v) in fields.as_object().ok_or_else(|| {
+                    ApiError(Error::InvalidInput("'fields' must be object".into()))
+                })? {
+                    m.insert(k.clone(), v.clone());
+                }
+                sc.put_with_id(&db, &coll, id, &merged)
+                    .await
+                    .map_err(ApiError::from)?;
+            } else if let Some(d) = o.get("delete") {
+                let id = d
+                    .get("id")
+                    .and_then(J::as_u64)
+                    .ok_or_else(|| ApiError(Error::InvalidInput("delete op needs 'id'".into())))?;
+                sc.delete(&db, &coll, id).await.map_err(ApiError::from)?;
+            } else {
+                return Err(ApiError(Error::InvalidInput(
+                    "bulk op needs insert|update|delete".into(),
+                )));
+            }
+            done += 1;
+        }
+        return Ok(Json(json!({ "ok": done })));
+    }
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     let mut c = coll_for(&st, &txn, &db, &coll)?;
     let mut done = 0usize;
@@ -513,7 +653,7 @@ async fn bulk_documents<P: PageIo>(
     Ok(Json(json!({ "ok": done })))
 }
 
-fn coll_for<P: PageIo>(
+fn coll_for<P: PageIo + Send + Sync + 'static>(
     st: &AppState<P>,
     txn: &ndb_transaction::Transaction<'_, P>,
     db: &str,
@@ -525,9 +665,29 @@ fn coll_for<P: PageIo>(
         .ok_or_else(|| ApiError(Error::NotFound(format!("collection '{db}/{coll}'"))))
 }
 
+/// The serving cluster when `db/coll` is sharded — the routing predicate
+/// for every doc/query handler (P9-W9).
+fn sharded<P: PageIo + Send + Sync + 'static>(
+    st: &AppState<P>,
+    db: &str,
+    coll: &str,
+) -> Option<Arc<ndb_cluster::ServerCluster<P>>> {
+    match &st.cluster {
+        Some(sc) if sc.is_sharded(db, coll) => Some(Arc::clone(sc)),
+        _ => None,
+    }
+}
+
+/// Feature not yet routed per-shard (index defs, aggregates, search).
+fn shard_unsupported(what: &str) -> ApiError {
+    ApiError(Error::InvalidInput(format!(
+        "{what} is not yet supported on sharded collections"
+    )))
+}
+
 // ---- search (§15.4) ------------------------------------------------------
 
-async fn search_text<P: PageIo>(
+async fn search_text<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
@@ -538,6 +698,9 @@ async fn search_text<P: PageIo>(
         .ok_or_else(|| ApiError(Error::InvalidInput("search needs 'query'".into())))?;
     let index = body.get("index").and_then(J::as_str).unwrap_or("");
     let top_k = body.get("topK").and_then(J::as_u64).unwrap_or(10) as usize;
+    if sharded(&st, &db, &coll).is_some() {
+        return Err(shard_unsupported("text search"));
+    }
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = coll_for(&st, &txn, &db, &coll)?;
     // Resolve the index name — explicit or the collection's only text index.
@@ -583,11 +746,14 @@ async fn search_text<P: PageIo>(
     })))
 }
 
-async fn search_vector<P: PageIo>(
+async fn search_vector<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    if sharded(&st, &db, &coll).is_some() {
+        return Err(shard_unsupported("vector search"));
+    }
     let vector = jvec_f32(&body, "vector")?;
     let k = body.get("k").and_then(J::as_u64).unwrap_or(10) as usize;
     let ef = body.get("ef").and_then(J::as_u64).unwrap_or(0) as usize;
@@ -616,11 +782,14 @@ async fn search_vector<P: PageIo>(
     })))
 }
 
-async fn search_hybrid<P: PageIo>(
+async fn search_hybrid<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    if sharded(&st, &db, &coll).is_some() {
+        return Err(shard_unsupported("hybrid search"));
+    }
     let mut q = ndb_hybrid::HybridQuery {
         limit: body.get("limit").and_then(J::as_u64).unwrap_or(10) as usize,
         fetch_k: body.get("fetchK").and_then(J::as_u64).unwrap_or(0) as usize,
@@ -696,11 +865,14 @@ fn jvec_f32(body: &J, key: &str) -> ApiResult<Vec<f32>> {
     Ok(out)
 }
 
-async fn aggregate<P: PageIo>(
+async fn aggregate<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    if sharded(&st, &db, &coll).is_some() {
+        return Err(shard_unsupported("aggregate pipelines"));
+    }
     let pipeline = json!({
         "database": db, "collection": coll,
         "pipeline": body.get("pipeline").cloned().unwrap_or(J::Array(vec![])),
@@ -721,11 +893,14 @@ async fn aggregate<P: PageIo>(
     ))
 }
 
-async fn explain<P: PageIo>(
+async fn explain<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
+    if sharded(&st, &db, &coll).is_some() {
+        return Err(shard_unsupported("explain"));
+    }
     let query = query_with_coll(&body, &db, &coll)?;
     let mut txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let plan = st
@@ -739,12 +914,25 @@ async fn explain<P: PageIo>(
     })))
 }
 
-async fn find<P: PageIo>(
+async fn find<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
     let query = query_with_coll(&body, &db, &coll)?;
+    if let Some(sc) = sharded(&st, &db, &coll) {
+        // Scatter-gather: ShardReader rewrites collection → "{coll}/v{v}"
+        // per shard and merges the global sort/top-K.
+        let r = sc
+            .find(&db, &coll, &query.to_string())
+            .await
+            .map_err(ApiError::from)?;
+        return Ok(Json(json!({
+            "docs": r.docs.iter().map(djson::doc_to_json).collect::<Vec<_>>(),
+            "scores": r.scores,
+            "explain": r.explain,
+        })));
+    }
     // Pure read — snapshot txn; begin_write would serialize queries
     // behind the single-writer lock for no benefit.
     let mut txn = st.engine.txns().begin().map_err(ApiError::from)?;
@@ -778,7 +966,7 @@ fn query_with_coll(body: &J, db: &str, coll: &str) -> ApiResult<J> {
 
 // ---- indexes (§15.5) -----------------------------------------------------
 
-async fn list_indexes<P: PageIo>(
+async fn list_indexes<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
 ) -> ApiResult<Json<J>> {
@@ -801,7 +989,7 @@ async fn list_indexes<P: PageIo>(
     Ok(Json(json!({ "indexes": all })))
 }
 
-async fn create_index<P: PageIo>(
+async fn create_index<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll)): Path<(String, String)>,
     Json(body): Json<J>,
@@ -812,6 +1000,9 @@ async fn create_index<P: PageIo>(
         .ok_or_else(|| ApiError(Error::InvalidInput("index needs 'name'".into())))?
         .to_string();
     let kind = body.get("kind").and_then(J::as_str).unwrap_or("secondary");
+    if sharded(&st, &db, &coll).is_some() {
+        return Err(shard_unsupported("index creation"));
+    }
     let mut txn = st.engine.txns().begin_write().map_err(ApiError::from)?;
     let mut c = coll_for(&st, &txn, &db, &coll)?;
     match kind {
@@ -888,7 +1079,7 @@ async fn create_index<P: PageIo>(
     Ok((StatusCode::CREATED, Json(json!({ "index": name }))))
 }
 
-async fn drop_index<P: PageIo>(
+async fn drop_index<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> ApiResult<impl IntoResponse> {
@@ -905,7 +1096,7 @@ async fn drop_index<P: PageIo>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn index_status<P: PageIo>(
+async fn index_status<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> ApiResult<Json<J>> {
@@ -930,7 +1121,7 @@ async fn index_status<P: PageIo>(
     })))
 }
 
-async fn rebuild_index<P: PageIo>(
+async fn rebuild_index<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> ApiResult<Json<J>> {
@@ -951,7 +1142,7 @@ async fn rebuild_index<P: PageIo>(
     Ok(Json(json!({ "index": name, "rebuilt": true })))
 }
 
-async fn validate_index<P: PageIo>(
+async fn validate_index<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> ApiResult<Json<J>> {
@@ -971,7 +1162,10 @@ async fn validate_index<P: PageIo>(
     ))
 }
 
-fn index_kind<P: PageIo>(c: &ndb_index::Collection<P>, name: &str) -> ApiResult<String> {
+fn index_kind<P: PageIo + Send + Sync + 'static>(
+    c: &ndb_index::Collection<P>,
+    name: &str,
+) -> ApiResult<String> {
     let m = c.meta();
     if m.indexes.iter().any(|i| i.name == name) {
         Ok("secondary".into())
@@ -986,7 +1180,12 @@ fn index_kind<P: PageIo>(c: &ndb_index::Collection<P>, name: &str) -> ApiResult<
 
 // ---- cluster (§15.6 stub) + admin (§15.7) --------------------------------
 
-async fn cluster_status<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn cluster_status<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
+    if let Some(sc) = &st.cluster {
+        return Ok(Json(sc.status_json()));
+    }
     // Single-node until Phase 9 — the shape mirrors what Raft will fill.
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let _ = txn;
@@ -997,7 +1196,9 @@ async fn cluster_status<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiRes
     })))
 }
 
-async fn admin_metrics<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn admin_metrics<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
     let txns = st.engine.txns();
     let (frames, resident, fetches, evictions) = st.engine.pool().pool_stats();
     Ok(Json(json!({
@@ -1015,7 +1216,9 @@ async fn admin_metrics<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResu
     })))
 }
 
-async fn admin_config<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn admin_config<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
     let cfg = st.config.lock().unwrap().clone();
     let j = cfg
         .as_ref()
@@ -1050,7 +1253,9 @@ fn redact(v: &mut J) {
     }
 }
 
-async fn admin_storage<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn admin_storage<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
     let (frames, resident, fetches, evictions) = st.engine.pool().pool_stats();
     let txns = st.engine.txns();
     Ok(Json(json!({
@@ -1065,7 +1270,9 @@ async fn admin_storage<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResu
     })))
 }
 
-async fn admin_txn<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn admin_txn<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
     let txns = st.engine.txns();
     Ok(Json(json!({
         "active_transactions": txns.active_transactions(),
@@ -1075,7 +1282,9 @@ async fn admin_txn<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<J
     })))
 }
 
-async fn admin_info<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn admin_info<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
     let _ = st;
     Ok(Json(json!({
         "name": "ndb",
@@ -1091,7 +1300,7 @@ async fn admin_info<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<
 /// `POST /admin/stress` — start a stress run against this node's own gRPC
 /// listener. Body: `{workers, duration_secs, seed_docs, mix{insert,read,
 /// update,delete,find,text,vector,hybrid}}` (all optional).
-async fn stress_start<P: PageIo>(
+async fn stress_start<P: PageIo + Send + Sync + 'static>(
     State(st): State<Arc<AppState<P>>>,
     Json(body): Json<J>,
 ) -> ApiResult<Json<J>> {
@@ -1117,7 +1326,9 @@ async fn stress_start<P: PageIo>(
 }
 
 /// `GET /admin/stress` — live status + per-op latency histograms.
-async fn stress_status<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn stress_status<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
     match st.stress.lock().unwrap().as_ref() {
         Some(h) => Ok(Json(h.snapshot())),
         None => Ok(Json(json!({ "phase": "idle" }))),
@@ -1126,7 +1337,9 @@ async fn stress_status<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResu
 
 /// `POST /admin/stress/stop` — request cancellation; workers drain fast
 /// (checked per op) and the phase flips to done.
-async fn stress_stop<P: PageIo>(State(st): State<Arc<AppState<P>>>) -> ApiResult<Json<J>> {
+async fn stress_stop<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+) -> ApiResult<Json<J>> {
     match st.stress.lock().unwrap().as_ref() {
         Some(h) => {
             h.stop();

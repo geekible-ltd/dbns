@@ -9,10 +9,21 @@ architectural decisions. This file is a working summary, not a replacement.
 
 ## Current state
 
-Phase 9 P9-W1–W8 complete (phase done) — consensus, membership, shard model,
-replicated writes, scatter–gather reads, failover,
-shard transfer/rebalance (see `docs/progress.md`,
+Phase 9 complete **including serving-path wiring (P9-W9)** — consensus,
+membership, shard model, replicated writes, scatter–gather reads,
+failover, shard transfer/rebalance, all reachable over the live
+REST/gRPC APIs when `cluster.enabled` (see `docs/progress.md`,
 ADR-008, ADR-009):
+- `ndb-cluster::server::ServerCluster` — per-node facade: raft TCP
+  listener + meta group (bootstrap/seed-join) + shard watcher; the
+  `ClusterInternal` gRPC service (`forward_write`/`shard_status`/
+  `join_cluster`) shares the public gRPC listener; `RemotePeer`
+  reads run over the public doc/search services on `"{coll}/v{v}"`.
+  `ndb-proto` (new crate) owns the generated protobuf code.
+  REST/gRPC doc CRUD + find route through the shard path for sharded
+  collections; `create_collection` auto-shards. New config:
+  `cluster.enabled`/`seeds`, `node.raft_id`/`raft_port`. Verified by
+  `ndb-server/tests/clustered.rs` (3 real processes, rf=3).
 - `ndb-cluster::coord` `ShardReader` — tagged-id `get` (leader-
   preferred), per-vshard `QueryEngine::find` scatter + global
   sort/skip/limit merge, `freshness` = per-replica applied log index.

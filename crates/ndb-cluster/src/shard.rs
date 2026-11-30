@@ -130,17 +130,70 @@ pub struct ShardGroups<P: PageIo + Send + Sync + 'static> {
     node_id: NodeId,
     router: Arc<MemRouter<P>>,
     config: Arc<Config>,
+    /// `true` = TCP transport (real nodes); `false` = in-process (tests).
+    tcp: bool,
     groups: tokio::sync::Mutex<BTreeMap<String, RaftNode<P>>>,
 }
 
 impl<P: PageIo + Send + Sync + 'static> ShardGroups<P> {
     pub fn new(node_id: NodeId, router: Arc<MemRouter<P>>, config: Arc<Config>) -> Self {
+        Self::with_tcp(node_id, router, config, false)
+    }
+
+    /// TCP-transport variant — peers dial each other's raft listener.
+    pub fn new_tcp(node_id: NodeId, router: Arc<MemRouter<P>>, config: Arc<Config>) -> Self {
+        Self::with_tcp(node_id, router, config, true)
+    }
+
+    fn with_tcp(
+        node_id: NodeId,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+        tcp: bool,
+    ) -> Self {
         Self {
             node_id,
             router,
             config,
+            tcp,
             groups: tokio::sync::Mutex::new(BTreeMap::new()),
         }
+    }
+
+    async fn open_shard(
+        &self,
+        engine: Arc<ndb_index::Engine<P>>,
+        name: &str,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+    ) -> Result<RaftNode<P>> {
+        let r = if self.tcp {
+            RaftNode::open_shard_tcp(
+                self.node_id,
+                name,
+                engine,
+                db,
+                collection,
+                vshard,
+                Arc::clone(&self.router),
+                Arc::clone(&self.config),
+            )
+            .await
+        } else {
+            RaftNode::open_shard_mem(
+                self.node_id,
+                name,
+                engine,
+                db,
+                collection,
+                vshard,
+                Arc::clone(&self.router),
+                Arc::clone(&self.config),
+            )
+            .await
+        };
+        r.map_err(|e| Error::Cluster(format!("open shard group {name}: {e}")))
     }
 
     /// Opens every vshard replica this node hosts for `db/collection`,
@@ -164,18 +217,9 @@ impl<P: PageIo + Send + Sync + 'static> ShardGroups<P> {
             if groups.contains_key(&name) {
                 continue;
             }
-            let node = RaftNode::open_shard_mem(
-                self.node_id,
-                &name,
-                Arc::clone(&engine),
-                db,
-                collection,
-                vshard,
-                Arc::clone(&self.router),
-                Arc::clone(&self.config),
-            )
-            .await
-            .map_err(|e| Error::Cluster(format!("open shard group {name}: {e}")))?;
+            let node = self
+                .open_shard(Arc::clone(&engine), &name, db, collection, vshard)
+                .await?;
             groups.insert(name, node);
             opened.push(vshard);
         }
@@ -197,18 +241,9 @@ impl<P: PageIo + Send + Sync + 'static> ShardGroups<P> {
         if groups.contains_key(&name) {
             return Ok(());
         }
-        let node = RaftNode::open_shard_mem(
-            self.node_id,
-            &name,
-            engine,
-            db,
-            collection,
-            vshard,
-            Arc::clone(&self.router),
-            Arc::clone(&self.config),
-        )
-        .await
-        .map_err(|e| Error::Cluster(format!("open shard group {name}: {e}")))?;
+        let node = self
+            .open_shard(engine, &name, db, collection, vshard)
+            .await?;
         groups.insert(name, node);
         Ok(())
     }
@@ -349,6 +384,26 @@ impl<P: PageIo + Send + Sync + 'static> ShardGroups<P> {
             .await
             .get(&shard_group(db, collection, vshard))
             .map(|g| g.raft.clone())
+    }
+
+    /// The raft handle for a group by its full name — serves the
+    /// internal `forward_write`/`shard_status` RPCs (P9-W9).
+    pub async fn raft_by_name(&self, name: &str) -> Option<NdbRaft<P>> {
+        self.groups.lock().await.get(name).map(|g| g.raft.clone())
+    }
+
+    /// The state machine for a group by its full name.
+    pub async fn sm_by_name(&self, name: &str) -> Option<ndb_raft::KvsMachine<P>> {
+        self.groups
+            .lock()
+            .await
+            .get(name)
+            .map(|g| g.state_machine.clone())
+    }
+
+    /// Every locally-hosted group name (shard + any others registered).
+    pub async fn group_names(&self) -> Vec<String> {
+        self.groups.lock().await.keys().cloned().collect()
     }
 
     /// The vshard's state machine on this node (test assertions +

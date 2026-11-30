@@ -34,6 +34,49 @@ pub async fn run(config_path: &Path) -> Result<()> {
 
     let engine = boot_engine(&config)?;
 
+    // ---- cluster (§4, P9-W9) -----------------------------------------------
+    // `cluster.enabled` boots the raft meta group over TCP, joins via
+    // seeds (or bootstraps), opens local shard groups, and starts the
+    // spec watcher. The serving states route sharded collections
+    // through it; unsharded ops stay single-node.
+    let server_cluster = if config.cluster.enabled {
+        let node_id = config
+            .node
+            .raft_id
+            .ok_or_else(|| Error::Config("cluster.enabled requires node.raft_id".into()))?;
+        let raft_port = config
+            .node
+            .raft_port
+            .ok_or_else(|| Error::Config("cluster.enabled requires node.raft_port".into()))?;
+        let raft_cfg = Arc::new(
+            openraft::Config {
+                cluster_name: config.cluster.name.clone(),
+                election_timeout_min: 500,
+                election_timeout_max: 1200,
+                heartbeat_interval: 100,
+                ..Default::default()
+            }
+            .validate()
+            .map_err(|e| Error::Config(format!("raft config: {e}")))?,
+        );
+        let listen = config.node.listen_address;
+        let boot = ndb_cluster::ClusterBoot {
+            node_id,
+            raft_addr: format!("{listen}:{raft_port}"),
+            rest_addr: format!("{listen}:{}", config.node.rest_port),
+            grpc_addr: format!("{listen}:{}", config.node.grpc_port),
+            cluster_id: config.cluster.name.clone(),
+            seeds: config.cluster.seeds.clone(),
+            vshard_count: config.cluster.virtual_shards,
+            replication_factor: config.cluster.replication_factor as u8,
+        };
+        let sc = ndb_cluster::ServerCluster::boot(Arc::clone(&engine), boot, raft_cfg).await?;
+        info!(node_id, seeds = ?config.cluster.seeds, "cluster enabled — raft meta group + shard watcher live");
+        Some(sc)
+    } else {
+        None
+    };
+
     // ---- REST (§15) -------------------------------------------------------
     let auth = auth_from_env();
     if auth.reader.is_some() || auth.writer.is_some() || auth.admin.is_some() {
@@ -41,6 +84,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     }
     let mut state = ndb_rest::AppState::new(Arc::clone(&engine));
     state.auth = Arc::new(auth);
+    state.cluster = server_cluster.clone();
     // The stress runner dials the gRPC listener on loopback.
     *state.grpc_target.lock().unwrap() =
         Some(format!("http://127.0.0.1:{}", config.node.grpc_port));
@@ -57,7 +101,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let rest_app = ndb_rest::router(app_state.clone());
 
     // ---- gRPC (§16) -------------------------------------------------------
-    let grpc_state = Arc::new(ndb_grpc::ServerState::new(engine));
+    let mut grpc_state = ndb_grpc::ServerState::new(Arc::clone(&engine));
+    grpc_state.cluster = server_cluster.clone();
+    let grpc_state = Arc::new(grpc_state);
     let svc = ndb_grpc::services(grpc_state);
 
     let rest_addr = SocketAddr::new(config.node.listen_address, config.node.rest_port);
@@ -108,8 +154,19 @@ pub async fn run(config_path: &Path) -> Result<()> {
             ndb_grpc::proto::transaction_service_server::TransactionServiceServer::new(
                 svc.transaction,
             ),
-        )
-        .serve(grpc_addr);
+        );
+
+    let grpc_server = if let Some(sc) = &server_cluster {
+        grpc_server
+            .add_service(
+                ndb_grpc::proto::cluster_internal_server::ClusterInternalServer::new(
+                    ndb_cluster::InternalSvc(Arc::clone(sc)),
+                ),
+            )
+            .serve(grpc_addr)
+    } else {
+        grpc_server.serve(grpc_addr)
+    };
 
     tokio::select! {
         r = axum::serve(rest_listener, rest_app) => {
@@ -127,6 +184,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     }
 
     ck_handle.abort();
+    if let Some(sc) = &server_cluster {
+        sc.shutdown().await;
+    }
     if let Err(e) = app_state.engine.checkpoint() {
         warn!(error = %e, "final checkpoint failed");
     }

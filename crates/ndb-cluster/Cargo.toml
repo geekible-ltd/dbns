@@ -10,6 +10,7 @@ ndb-page = { path = "../ndb-page" }
 ndb-buffer = { path = "../ndb-buffer" }
 ndb-transaction = { path = "../ndb-transaction" }
 ndb-raft = { path = "../ndb-raft" }
+ndb-proto = { path = "../ndb-proto" }
 ndb-document = { path = "../ndb-document" }
 ndb-index = { path = "../ndb-index" }
 ndb-aggregation = { path = "../ndb-aggregation" }
@@ -21,6 +22,9 @@ tokio = { workspace = true, features = ["time"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 bincode = "1"
+tonic = { workspace = true }
+async-trait = "0.1"
+tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

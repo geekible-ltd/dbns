@@ -1248,6 +1248,7 @@ dependencies = [
 name = "ndb-cluster"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bincode",
  "ndb-aggregation",
  "ndb-buffer",
@@ -1255,6 +1256,7 @@ dependencies = [
  "ndb-document",
  "ndb-index",
  "ndb-page",
+ "ndb-proto",
  "ndb-query-ast",
  "ndb-query-executor",
  "ndb-query-parser",
@@ -1267,6 +1269,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]
@@ -1317,12 +1321,14 @@ dependencies = [
  "ndb-aggregation",
  "ndb-analyzer",
  "ndb-buffer",
+ "ndb-cluster",
  "ndb-common",
  "ndb-document",
  "ndb-hnsw",
  "ndb-hybrid",
  "ndb-index",
  "ndb-page",
+ "ndb-proto",
  "ndb-query-executor",
  "ndb-transaction",
  "ndb-vector",
@@ -1331,7 +1337,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
- "tonic-build",
  "tracing",
 ]
 
@@ -1407,6 +1412,15 @@ version = "0.1.0"
 dependencies = [
  "ndb-common",
  "proptest",
+]
+
+[[package]]
+name = "ndb-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "tonic",
+ "tonic-build",
 ]
 
 [[package]]
@@ -1498,6 +1512,7 @@ dependencies = [
  "ndb-aggregation",
  "ndb-analyzer",
  "ndb-buffer",
+ "ndb-cluster",
  "ndb-common",
  "ndb-config",
  "ndb-document",
@@ -1530,6 +1545,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "ndb-btree",
  "ndb-buffer",
+ "ndb-cluster",
  "ndb-common",
  "ndb-config",
  "ndb-grpc",
@@ -1539,8 +1555,11 @@ dependencies = [
  "ndb-storage",
  "ndb-transaction",
  "ndb-wal",
+ "openraft",
+ "reqwest",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "tokio",
  "tonic",
  "tracing",

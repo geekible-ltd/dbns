@@ -63,6 +63,14 @@ pub struct NodeConfig {
     pub rest_port: u16,
     #[serde(default = "default_grpc_port")]
     pub grpc_port: u16,
+    /// Numeric raft identity — required when `cluster.enabled` (§4.2;
+    /// `node.id` stays the human-readable name).
+    #[serde(default)]
+    pub raft_id: Option<u64>,
+    /// TCP listener for inter-node raft RPCs — required when
+    /// `cluster.enabled` (§4.1; distinct from the gRPC API port).
+    #[serde(default)]
+    pub raft_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +85,14 @@ pub struct ClusterConfig {
     /// Virtual shards per large collection (spec §4.3).
     #[serde(default = "default_virtual_shards")]
     pub virtual_shards: u32,
+    /// Run as a clustered node: raft transport + meta group + shard
+    /// routing (P9-W9). `false` keeps the single-node serving path.
+    #[serde(default)]
+    pub enabled: bool,
+    /// gRPC addresses (`host:port`) of existing members to join
+    /// through. Empty (with `enabled`) = bootstrap a new cluster.
+    #[serde(default)]
+    pub seeds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -295,6 +311,8 @@ impl Default for NodeConfig {
             listen_address: default_listen_addr(),
             rest_port: default_rest_port(),
             grpc_port: default_grpc_port(),
+            raft_id: None,
+            raft_port: None,
         }
     }
 }
@@ -306,6 +324,8 @@ impl Default for ClusterConfig {
             replication_factor: default_replication_factor(),
             consensus: ConsensusAlgorithm::default(),
             virtual_shards: default_virtual_shards(),
+            enabled: false,
+            seeds: Vec::new(),
         }
     }
 }
@@ -449,6 +469,23 @@ impl Config {
         }
         if self.cluster.virtual_shards == 0 {
             problems.push("cluster.virtual_shards must be non-zero".into());
+        }
+        if self.cluster.enabled {
+            if self.node.raft_id.is_none() {
+                problems.push("node.raft_id is required when cluster.enabled".into());
+            }
+            match self.node.raft_port {
+                None => problems.push("node.raft_port is required when cluster.enabled".into()),
+                Some(p) if p == 0 || p == self.node.rest_port || p == self.node.grpc_port => {
+                    problems.push(
+                        "node.raft_port must be non-zero and differ from rest/grpc ports".into(),
+                    );
+                }
+                _ => {}
+            }
+            if self.cluster.seeds.iter().any(|s| s.trim().is_empty()) {
+                problems.push("cluster.seeds must not contain empty addresses".into());
+            }
         }
         if self.storage.path.as_os_str().is_empty() {
             problems.push("storage.path must not be empty".into());

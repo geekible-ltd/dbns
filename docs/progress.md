@@ -285,6 +285,34 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       tenant-affinity or saga, 2PC deferred with rationale. Test:
       watermark assertions — leader ∈ replicas, index > 0, all replica
       freshness ≤ watermark.
+- [x] **P9-W9 Serving-path integration**: the distribution layer is
+      wired into `ndb-server`, no longer test-only.
+      `ndb-cluster::server::ServerCluster` facade boots the raft TCP
+      listener, meta group (bootstrap or `JoinCluster` seed join →
+      learner → voter → `Active`), and a spec watcher that opens local
+      shard groups + initialises leaders. `ClusterInternal` gRPC
+      (`forward_write` for meta CAS + shard Doc ops, `shard_status`,
+      `join_cluster`) rides on the same gRPC listener via
+      `ndb-proto` (new leaf crate owning generated code). `RemotePeer`
+      reads go over the public `DocumentService`/`SearchService` on
+      the shard collection; `ShardReader`/`ShardWriter` try replicas
+      in order and skip unreachable peers. `cluster.enabled` +
+      `node.raft_id`/`raft_port` + `cluster.seeds` config; REST
+      handlers route insert/get/replace/patch/delete/bulk/find through
+      `sc.put`/`put_with_id`/`delete`/`get`/`find` when the collection
+      is sharded (`create_collection` auto-`enable_sharding`s); gRPC
+      mirrors it; `cluster/status` reports real metadata. Per-shard
+      text/vector/hybrid/aggregate/index-create are rejected with a
+      clear "not supported on sharded collections" (index-def
+      propagation is the follow-up). `bulk` shard path is per-op,
+      not atomic. Test: `ndb-server/tests/clustered.rs` — three real
+      processes, rf=3, round-robin inserts (forwarded via
+      `forward_write`), cross-node tagged gets, scatter-gather find
+      with global sort, cluster status = 3 nodes.
+      Follow-ups: shard-collection drop/GC on `drop_collection`
+      (spec removal done, group close + "{coll}/v{v}" cleanup
+      pending), `$group` merge + index-def propagation for shard
+      colls, gRPC doc streaming ops on sharded colls.
 
 ### Phases 10–11 (not started)
 - [ ] Phase 10 — security: multi-tenancy, RBAC, TLS, encryption, audit

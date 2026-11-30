@@ -54,20 +54,41 @@ impl<P: PageIo + Send + Sync + 'static> RaftNode<P> {
     ) -> Result<Self, openraft::error::Fatal<NdbTypes>> {
         let log_store = NdbLogStore::open(Arc::clone(&txns), pool, group).map_err(fatal_storage)?;
         let state_machine = KvsMachine::open(txns, pool, group).map_err(fatal_storage)?;
-        let raft = Raft::new(
+        Self::spawn(
             node_id,
+            group,
+            Arc::clone(&router),
             config,
             MemNetworkFactory::new(Arc::clone(&router), group),
-            log_store.clone(),
-            state_machine.clone(),
-        )
-        .await?;
-        router.register(group, node_id, raft.clone()).await;
-        Ok(Self {
-            raft,
             log_store,
             state_machine,
-        })
+        )
+        .await
+    }
+
+    /// Like [`RaftNode::open_mem`] but over the TCP transport — peers are
+    /// reached by dialling `Node.addr`; `router` is still the local
+    /// registry [`serve_tcp`] demultiplexes inbound RPCs through.
+    pub async fn open_tcp(
+        node_id: NodeId,
+        group: &str,
+        txns: Arc<TxnManager<P>>,
+        pool: &Arc<BufferPool<P>>,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+    ) -> Result<Self, openraft::error::Fatal<NdbTypes>> {
+        let log_store = NdbLogStore::open(Arc::clone(&txns), pool, group).map_err(fatal_storage)?;
+        let state_machine = KvsMachine::open(txns, pool, group).map_err(fatal_storage)?;
+        Self::spawn(
+            node_id,
+            group,
+            Arc::clone(&router),
+            config,
+            TcpNetworkFactory::<P>::new(node_id, group),
+            log_store,
+            state_machine,
+        )
+        .await
     }
 
     /// Like [`RaftNode::open_mem`], but binds the state machine to shard
@@ -84,6 +105,54 @@ impl<P: PageIo + Send + Sync + 'static> RaftNode<P> {
         router: Arc<MemRouter<P>>,
         config: Arc<Config>,
     ) -> Result<Self, openraft::error::Fatal<NdbTypes>> {
+        let (log_store, state_machine) =
+            Self::shard_stores(node_id, group, engine, db, collection, vshard)?;
+        Self::spawn(
+            node_id,
+            group,
+            Arc::clone(&router),
+            config,
+            MemNetworkFactory::new(Arc::clone(&router), group),
+            log_store,
+            state_machine,
+        )
+        .await
+    }
+
+    /// TCP variant of [`RaftNode::open_shard_mem`] (P9-W9 — real nodes).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_shard_tcp(
+        node_id: NodeId,
+        group: &str,
+        engine: Arc<ndb_index::Engine<P>>,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+    ) -> Result<Self, openraft::error::Fatal<NdbTypes>> {
+        let (log_store, state_machine) =
+            Self::shard_stores(node_id, group, engine, db, collection, vshard)?;
+        Self::spawn(
+            node_id,
+            group,
+            Arc::clone(&router),
+            config,
+            TcpNetworkFactory::<P>::new(node_id, group),
+            log_store,
+            state_machine,
+        )
+        .await
+    }
+
+    fn shard_stores(
+        _node_id: NodeId,
+        group: &str,
+        engine: Arc<ndb_index::Engine<P>>,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+    ) -> Result<(NdbLogStore<P>, KvsMachine<P>), openraft::error::Fatal<NdbTypes>> {
         let txns = engine.txns_arc();
         let pool = Arc::clone(engine.pool());
         let log_store =
@@ -91,10 +160,27 @@ impl<P: PageIo + Send + Sync + 'static> RaftNode<P> {
         let state_machine =
             KvsMachine::open_shard(engine, db, collection, vshard, txns, &pool, group)
                 .map_err(fatal_storage)?;
+        Ok((log_store, state_machine))
+    }
+
+    async fn spawn<N>(
+        node_id: NodeId,
+        group: &str,
+        router: Arc<MemRouter<P>>,
+        config: Arc<Config>,
+        network: N,
+        log_store: NdbLogStore<P>,
+        state_machine: KvsMachine<P>,
+    ) -> Result<Self, openraft::error::Fatal<NdbTypes>>
+    where
+        N: openraft::RaftNetworkFactory<NdbTypes> + Send + 'static,
+        N::Network:
+            openraft::network::NetSnapshot<NdbTypes, SnapshotData = std::io::Cursor<Vec<u8>>>,
+    {
         let raft = Raft::new(
             node_id,
             config,
-            MemNetworkFactory::new(Arc::clone(&router), group),
+            network,
             log_store.clone(),
             state_machine.clone(),
         )

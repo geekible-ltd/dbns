@@ -1,0 +1,12 @@
+[package]
+name = "ndb-proto"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+tonic.workspace = true
+prost.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true

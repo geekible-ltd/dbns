@@ -18,7 +18,7 @@ use ndb_page::PageIo;
 use serde_json::{Value as J, json};
 
 pub mod proto {
-    tonic::include_proto!("dbns.v1");
+    pub use ndb_proto::*;
 }
 
 use proto::administration_service_server::AdministrationService;
@@ -41,7 +41,7 @@ fn to_status(e: Error) -> Status {
 }
 
 #[allow(clippy::result_large_err)] // Status is tonic's mandated error type
-fn coll<P: PageIo>(
+fn coll<P: PageIo + Send + Sync + 'static>(
     st: &ServerState<P>,
     txn: &ndb_transaction::Transaction<'_, P>,
     db: &str,
@@ -51,6 +51,25 @@ fn coll<P: PageIo>(
         .collection(txn, db, coll)
         .map_err(to_status)?
         .ok_or_else(|| Status::not_found(format!("collection '{db}/{coll}'")))
+}
+
+/// The serving cluster when `db/coll` is sharded — routing predicate
+/// for every doc/query RPC (P9-W9).
+fn sharded<P: PageIo + Send + Sync + 'static>(
+    st: &ServerState<P>,
+    db: &str,
+    coll: &str,
+) -> Option<Arc<ndb_cluster::ServerCluster<P>>> {
+    match &st.cluster {
+        Some(sc) if sc.is_sharded(db, coll) => Some(Arc::clone(sc)),
+        _ => None,
+    }
+}
+
+fn shard_unsupported(what: &str) -> Status {
+    Status::failed_precondition(format!(
+        "{what} is not yet supported on sharded collections"
+    ))
 }
 
 fn doc_hit(doc: &ndb_document::Document, score: f64, legs: &[&str]) -> DocHit {
@@ -70,18 +89,21 @@ fn stream_of<T: Send + 'static>(items: Vec<Result<T, Status>>) -> Response<BoxSt
 }
 
 /// Shared server state — one instance feeds every service impl.
-pub struct ServerState<P: PageIo> {
+pub struct ServerState<P: PageIo + Send + Sync + 'static> {
     pub engine: Arc<ndb_index::Engine<P>>,
     pub qe: ndb_aggregation::QueryEngine,
     pub started: std::time::Instant,
+    /// Cluster serving facade — `Some` when `cluster.enabled` (P9-W9).
+    pub cluster: Option<Arc<ndb_cluster::ServerCluster<P>>>,
 }
 
-impl<P: PageIo> ServerState<P> {
+impl<P: PageIo + Send + Sync + 'static> ServerState<P> {
     pub fn new(engine: Arc<ndb_index::Engine<P>>) -> Self {
         Self {
             engine,
             qe: ndb_aggregation::QueryEngine::new(),
             started: std::time::Instant::now(),
+            cluster: None,
         }
     }
 
@@ -109,7 +131,7 @@ fn aj(j: J) -> AdminJson {
 
 // ---- DatabaseService ------------------------------------------------------
 
-pub struct DbSvc<P: PageIo>(pub Arc<ServerState<P>>);
+pub struct DbSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> DatabaseService for DbSvc<P> {
@@ -171,7 +193,7 @@ impl<P: PageIo + Send + Sync + 'static> DatabaseService for DbSvc<P> {
 
 // ---- CollectionService ----------------------------------------------------
 
-pub struct CollSvc<P: PageIo>(pub Arc<ServerState<P>>);
+pub struct CollSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
@@ -202,12 +224,20 @@ impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
             }
             s
         };
-        let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
-        self.0
-            .engine
-            .create_collection(&mut txn, &req.database, &req.name, schema)
-            .map_err(to_status)?;
-        txn.commit().map_err(to_status)?;
+        {
+            let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
+            self.0
+                .engine
+                .create_collection(&mut txn, &req.database, &req.name, schema)
+                .map_err(to_status)?;
+            txn.commit().map_err(to_status)?;
+        }
+        // Cluster mode: every new collection is sharded (P9-W9).
+        if let Some(sc) = &self.0.cluster {
+            sc.enable_sharding(&req.database, &req.name)
+                .await
+                .map_err(to_status)?;
+        }
         Ok(Response::new(CollStatus {
             ok: true,
             detail: req.name,
@@ -231,6 +261,16 @@ impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
     }
     async fn drop_collection(&self, r: Request<CollRef>) -> Result<Response<CollStatus>, Status> {
         let req = r.into_inner();
+        if sharded(&self.0, &req.database, &req.collection).is_some() {
+            let sc = self.0.cluster.as_ref().unwrap();
+            let key = format!("{}/{}", req.database, req.collection);
+            sc.mutate_meta(|m| {
+                m.shards.remove(&key);
+                Ok(())
+            })
+            .await
+            .map_err(to_status)?;
+        }
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         self.0
             .engine
@@ -246,7 +286,7 @@ impl<P: PageIo + Send + Sync + 'static> CollectionService for CollSvc<P> {
 
 // ---- DocumentService ------------------------------------------------------
 
-pub struct DocSvc<P: PageIo>(pub Arc<ServerState<P>>);
+pub struct DocSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
@@ -255,6 +295,13 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
         let doc_j = req.doc.map(|d| d.json).unwrap_or_default();
         let j: J =
             serde_json::from_str(&doc_j).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
+            let id = sc
+                .put(&req.database, &req.collection, &j)
+                .await
+                .map_err(to_status)?;
+            return Ok(Response::new(InsertRes { id }));
+        }
         let doc = djson::doc_from_json(&j).map_err(to_status)?;
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         let mut c = coll(&self.0, &txn, &req.database, &req.collection)?;
@@ -264,6 +311,16 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
     }
     async fn get(&self, r: Request<DocRef>) -> Result<Response<DocJson>, Status> {
         let req = r.into_inner();
+        if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
+            let doc = sc
+                .get(&req.database, &req.collection, req.id)
+                .await
+                .map_err(to_status)?
+                .ok_or_else(|| Status::not_found(format!("document {}", req.id)))?;
+            return Ok(Response::new(DocJson {
+                json: djson::doc_to_json(&doc).to_string(),
+            }));
+        }
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let c = coll(&self.0, &txn, &req.database, &req.collection)?;
         let doc = c
@@ -278,6 +335,18 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
         let req = r.into_inner();
         let j: J = serde_json::from_str(&req.doc.map(|d| d.json).unwrap_or_default())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
+            sc.put_with_id(&req.database, &req.collection, req.id, &j)
+                .await
+                .map_err(to_status)?;
+            let mut dj = j;
+            if let Some(o) = dj.as_object_mut() {
+                o.insert("_id".into(), J::from(req.id));
+            }
+            return Ok(Response::new(DocJson {
+                json: dj.to_string(),
+            }));
+        }
         let mut doc = djson::doc_from_json(&j).map_err(to_status)?;
         doc.id = ndb_common::ids::DocumentId::new(req.id);
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
@@ -297,6 +366,31 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
         let req = r.into_inner();
         let j: J = serde_json::from_str(&req.patch.map(|d| d.json).unwrap_or_default())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
+            let cur = sc
+                .get(&req.database, &req.collection, req.id)
+                .await
+                .map_err(to_status)?
+                .ok_or_else(|| Status::not_found(format!("document {}", req.id)))?;
+            let mut merged = djson::doc_to_json(&cur);
+            let m = merged
+                .as_object_mut()
+                .ok_or_else(|| Status::internal("doc_to_json shape"))?;
+            for (k, v) in j
+                .as_object()
+                .ok_or_else(|| Status::invalid_argument("patch must be object"))?
+            {
+                if k != "_id" {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            sc.put_with_id(&req.database, &req.collection, req.id, &merged)
+                .await
+                .map_err(to_status)?;
+            return Ok(Response::new(DocJson {
+                json: merged.to_string(),
+            }));
+        }
         let did = ndb_common::ids::DocumentId::new(req.id);
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         let mut c = coll(&self.0, &txn, &req.database, &req.collection)?;
@@ -321,6 +415,19 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
     }
     async fn delete(&self, r: Request<DocRef>) -> Result<Response<DbStatus>, Status> {
         let req = r.into_inner();
+        if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
+            let ok = sc
+                .delete(&req.database, &req.collection, req.id)
+                .await
+                .map_err(to_status)?;
+            if !ok {
+                return Err(Status::not_found(format!("document {}", req.id)));
+            }
+            return Ok(Response::new(DbStatus {
+                ok: true,
+                detail: req.id.to_string(),
+            }));
+        }
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         let mut c = coll(&self.0, &txn, &req.database, &req.collection)?;
         let ok = c
@@ -358,6 +465,17 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
         while let Some(item) = stream.message().await? {
             items.push(item);
         }
+        if let Some(sc) = sharded(&self.0, &db, &coll_name) {
+            // Per-doc shard writes — NOT atomic across the batch.
+            let mut n = 0u64;
+            for item in items {
+                let j: J = serde_json::from_str(&item.json)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                sc.put(&db, &coll_name, &j).await.map_err(to_status)?;
+                n += 1;
+            }
+            return Ok(Response::new(BulkRes { inserted: n }));
+        }
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         let mut c = coll(&self.0, &txn, &db, &coll_name)?;
         let mut n = 0u64;
@@ -375,6 +493,26 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
     type BulkGetStream = BoxStream<DocJson>;
     async fn bulk_get(&self, r: Request<CollRef>) -> Result<Response<Self::BulkGetStream>, Status> {
         let req = r.into_inner();
+        if let Some(sc) = sharded(&self.0, &req.database, &req.collection) {
+            let q = json!({
+                "database": req.database, "collection": req.collection,
+                "filter": {},
+            });
+            let res = sc
+                .find(&req.database, &req.collection, &q.to_string())
+                .await
+                .map_err(to_status)?;
+            let items: Vec<Result<DocJson, Status>> = res
+                .docs
+                .iter()
+                .map(|d| {
+                    Ok(DocJson {
+                        json: djson::doc_to_json(d).to_string(),
+                    })
+                })
+                .collect();
+            return Ok(stream_of(items));
+        }
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let c = coll(&self.0, &txn, &req.database, &req.collection)?;
         let docs = c.scan(&txn).map_err(to_status)?;
@@ -392,7 +530,7 @@ impl<P: PageIo + Send + Sync + 'static> DocumentService for DocSvc<P> {
 
 // ---- SearchService ---------------------------------------------------------
 
-pub struct SearchSvc<P: PageIo>(pub Arc<ServerState<P>>);
+pub struct SearchSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
@@ -404,8 +542,25 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         let o = q
             .as_object_mut()
             .ok_or_else(|| Status::invalid_argument("query must be object"))?;
+        let db = req.database.clone();
+        let coll_name = req.collection.clone();
         o.insert("database".into(), J::String(req.database));
         o.insert("collection".into(), J::String(req.collection));
+        if let Some(sc) = sharded(&self.0, &db, &coll_name) {
+            // Scatter-gather through the shard reader (P9-W9).
+            let res = sc
+                .find(&db, &coll_name, &q.to_string())
+                .await
+                .map_err(to_status)?;
+            let scores = res.scores.clone().unwrap_or_default();
+            let items: Vec<Result<DocHit, Status>> = res
+                .docs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| Ok(doc_hit(d, scores.get(i).copied().unwrap_or(0.0), &[])))
+                .collect();
+            return Ok(stream_of(items));
+        }
         // Pure read — a snapshot txn, not the serialized write slot.
         let mut txn = self.0.engine.txns().begin().map_err(to_status)?;
         let res = self
@@ -434,6 +589,9 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         r: Request<TextSearchReq>,
     ) -> Result<Response<Self::TextSearchStream>, Status> {
         let req = r.into_inner();
+        if sharded(&self.0, &req.database, &req.collection).is_some() {
+            return Err(shard_unsupported("text search"));
+        }
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let c = coll(&self.0, &txn, &req.database, &req.collection)?;
         let iname = if req.index.is_empty() {
@@ -473,6 +631,9 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         r: Request<VectorSearchReq>,
     ) -> Result<Response<Self::VectorSearchStream>, Status> {
         let req = r.into_inner();
+        if sharded(&self.0, &req.database, &req.collection).is_some() {
+            return Err(shard_unsupported("vector search"));
+        }
         let txn = self.0.engine.txns().begin().map_err(to_status)?;
         let c = coll(&self.0, &txn, &req.database, &req.collection)?;
         let iname = if req.index.is_empty() {
@@ -554,6 +715,9 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
         r: Request<AggregateReq>,
     ) -> Result<Response<Self::AggregateStream>, Status> {
         let req = r.into_inner();
+        if sharded(&self.0, &req.database, &req.collection).is_some() {
+            return Err(shard_unsupported("aggregate pipelines"));
+        }
         let p = json!({"database": req.database, "collection": req.collection, "pipeline": serde_json::from_str::<J>(&req.pipeline_json).unwrap_or(J::Null)});
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         let docs = self
@@ -580,6 +744,9 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
 
     async fn explain(&self, r: Request<FindReq>) -> Result<Response<ExplainRes>, Status> {
         let req = r.into_inner();
+        if sharded(&self.0, &req.database, &req.collection).is_some() {
+            return Err(shard_unsupported("explain"));
+        }
         let mut q: J = serde_json::from_str(&req.query_json)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let o = q
@@ -603,10 +770,13 @@ impl<P: PageIo + Send + Sync + 'static> SearchService for SearchSvc<P> {
 
 // ---- IndexService ------------------------------------------------------------
 
-pub struct IndexSvc<P: PageIo>(pub Arc<ServerState<P>>);
+pub struct IndexSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[allow(clippy::result_large_err)]
-fn index_kind<P: PageIo>(c: &ndb_index::Collection<P>, name: &str) -> Result<&'static str, Status> {
+fn index_kind<P: PageIo + Send + Sync + 'static>(
+    c: &ndb_index::Collection<P>,
+    name: &str,
+) -> Result<&'static str, Status> {
     let m = c.meta();
     if m.indexes.iter().any(|i| i.name == name) {
         Ok("secondary")
@@ -645,6 +815,9 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
     }
     async fn create_index(&self, r: Request<IndexDef>) -> Result<Response<DbStatus>, Status> {
         let req = r.into_inner();
+        if sharded(&self.0, &req.database, &req.collection).is_some() {
+            return Err(shard_unsupported("index creation"));
+        }
         let mut txn = self.0.engine.txns().begin_write().map_err(to_status)?;
         let mut c = coll(&self.0, &txn, &req.database, &req.collection)?;
         match req.kind.as_str() {
@@ -756,7 +929,7 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
 
 // ---- AdministrationService ----------------------------------------------------
 
-pub struct AdminSvc<P: PageIo>(pub Arc<ServerState<P>>);
+pub struct AdminSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> AdministrationService for AdminSvc<P> {
@@ -816,11 +989,14 @@ impl<P: PageIo + Send + Sync + 'static> AdministrationService for AdminSvc<P> {
 
 // ---- ClusterService ------------------------------------------------------------
 
-pub struct ClusterSvc<P: PageIo>(pub Arc<ServerState<P>>);
+pub struct ClusterSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> ClusterService for ClusterSvc<P> {
     async fn status(&self, _: Request<Empty>) -> Result<Response<AdminJson>, Status> {
+        if let Some(sc) = &self.0.cluster {
+            return Ok(Response::new(aj(sc.status_json())));
+        }
         Ok(Response::new(aj(json!({
             "cluster": "ndb",
             "node": {"id": "node-1", "role": "leader", "state": "healthy"},
@@ -831,7 +1007,7 @@ impl<P: PageIo + Send + Sync + 'static> ClusterService for ClusterSvc<P> {
 
 // ---- TransactionService ---------------------------------------------------------
 
-pub struct TxnSvc<P: PageIo>(pub Arc<ServerState<P>>);
+pub struct TxnSvc<P: PageIo + Send + Sync + 'static>(pub Arc<ServerState<P>>);
 
 #[tonic::async_trait]
 impl<P: PageIo + Send + Sync + 'static> TransactionService for TxnSvc<P> {
@@ -849,7 +1025,7 @@ impl<P: PageIo + Send + Sync + 'static> TransactionService for TxnSvc<P> {
 }
 
 /// All services on one `Arc<ServerState>` — wired by `ndb-server`.
-pub struct Services<P: PageIo> {
+pub struct Services<P: PageIo + Send + Sync + 'static> {
     pub database: DbSvc<P>,
     pub collection: CollSvc<P>,
     pub document: DocSvc<P>,
@@ -860,7 +1036,7 @@ pub struct Services<P: PageIo> {
     pub transaction: TxnSvc<P>,
 }
 
-pub fn services<P: PageIo>(st: Arc<ServerState<P>>) -> Services<P> {
+pub fn services<P: PageIo + Send + Sync + 'static>(st: Arc<ServerState<P>>) -> Services<P> {
     Services {
         database: DbSvc(Arc::clone(&st)),
         collection: CollSvc(Arc::clone(&st)),

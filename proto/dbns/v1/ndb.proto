@@ -225,3 +225,45 @@ service TransactionService {
   rpc Rollback(TxnHandle) returns (DbStatus);
 }
 message TxnHandle { uint64 id = 1; }
+
+// ---- ClusterInternal (node-to-node, spec §4/§14) ---------------------------
+// Internal raft-forward + membership RPCs between cluster nodes. Not part of
+// the public client contract — peers speak these to each other only.
+
+service ClusterInternal {
+  // Forward a state-machine command to a locally-hosted raft group: the
+  // receiving node runs client_write on the named group. Covers shard Doc*
+  // writes and cluster-meta CAS mutations alike.
+  rpc ForwardWrite(ForwardWriteReq) returns (ForwardWriteResp);
+  // Replica status for one raft group on this node — freshness reads.
+  rpc ShardStatus(ShardStatusReq) returns (ShardStatusResp);
+  // Ask this node to join the cluster (forwarded to the meta leader).
+  rpc JoinCluster(JoinClusterReq) returns (JoinClusterResp);
+}
+
+message ForwardWriteReq {
+  string group = 1;
+  bytes command = 2;   // bincode SmCommand
+}
+message ForwardWriteResp {
+  bytes response = 1;            // bincode SmResponse when ok
+  uint64 forward_to_leader = 2;  // leader node id; 0 = none/err
+  string error = 3;
+}
+message ShardStatusReq { string group = 1; }
+message ShardStatusResp {
+  bool found = 1;
+  string state = 2;              // openraft ServerState debug name
+  uint64 applied_index = 3;      // 0 = nothing applied yet
+}
+message JoinClusterReq {
+  uint64 node_id = 1;
+  string raft_addr = 2;          // raft TCP transport addr
+  string rest_addr = 3;
+  string grpc_addr = 4;
+}
+message JoinClusterResp {
+  bool accepted = 1;
+  uint64 forward_to_leader = 2;  // 0 = none/err
+  string error = 3;
+}

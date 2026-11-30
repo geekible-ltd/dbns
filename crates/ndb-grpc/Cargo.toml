@@ -2,10 +2,11 @@
 name = "ndb-grpc"
 version.workspace = true
 edition.workspace = true
-build = "build.rs"
 
 [dependencies]
+ndb-proto = { path = "../ndb-proto" }
 ndb-common = { path = "../ndb-common" }
+ndb-cluster = { path = "../ndb-cluster" }
 ndb-document = { path = "../ndb-document" }
 ndb-index = { path = "../ndb-index" }
 ndb-aggregation = { path = "../ndb-aggregation" }
@@ -25,5 +26,3 @@ futures.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 
-[build-dependencies]
-tonic-build.workspace = true

@@ -32,6 +32,40 @@ use openraft::rt::WatchReceiver;
 
 use crate::{Cluster, ShardGroups, ShardingSpec};
 
+/// What the coordinator needs from a replica: vshard hosting/leader
+/// facts plus document reads. [`ShardPeer`] implements it over local
+/// handles; `remote::RemotePeer` (P9-W9) implements it over the node's
+/// public gRPC surface — shard collections are ordinary collections.
+#[async_trait::async_trait]
+pub trait PeerRead: Send + Sync {
+    fn node_id(&self) -> NodeId;
+    /// Does this peer host a readable replica of `vshard`? `spec` is
+    /// the placement the reader is using — remote peers answer from
+    /// it directly rather than being polled per vshard.
+    async fn hosts(&self, spec: &ShardingSpec, db: &str, collection: &str, vshard: u32) -> bool;
+    /// Is this peer's replica the current shard leader?
+    async fn is_leader(&self, db: &str, collection: &str, vshard: u32) -> bool;
+    /// Point read on the shard collection `{collection}/v{vshard}`.
+    async fn get_doc(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        doc_id: u64,
+    ) -> Result<Option<Document>>;
+    /// `QueryEngine::find` on the shard collection `{collection}/v{vshard}`
+    /// — the coordinator passes an already-rewritten query body.
+    async fn find(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        query_json: &str,
+    ) -> Result<QueryResult>;
+    /// The replica's applied raft log index (read-freshness bound).
+    async fn applied(&self, db: &str, collection: &str, vshard: u32) -> Option<u64>;
+}
+
 /// One node's readable surface: its engine plus its shard-group
 /// registry (used both to know which vshards it hosts and to read
 /// replica freshness).
@@ -41,20 +75,127 @@ pub struct ShardPeer<P: PageIo + Send + Sync + 'static> {
     pub shards: Arc<ShardGroups<P>>,
 }
 
-/// Scatter–gather reads over a sharded collection.
-pub struct ShardReader<'a, P: PageIo + Send + Sync + 'static> {
-    cluster: &'a Cluster<P>,
-    peers: &'a [ShardPeer<P>],
-    qe: QueryEngine,
+pub(crate) fn shard_coll(collection: &str, vshard: u32) -> String {
+    format!("{collection}/v{vshard}")
 }
 
-impl<'a, P: PageIo + Send + Sync + 'static> ShardReader<'a, P> {
-    pub fn new(cluster: &'a Cluster<P>, peers: &'a [ShardPeer<P>]) -> Self {
-        Self {
-            cluster,
-            peers,
-            qe: QueryEngine::new(),
+#[async_trait::async_trait]
+impl<P: PageIo + Send + Sync + 'static> PeerRead for ShardPeer<P> {
+    fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    async fn hosts(&self, _spec: &ShardingSpec, db: &str, collection: &str, vshard: u32) -> bool {
+        self.shards.raft(db, collection, vshard).await.is_some()
+    }
+
+    async fn is_leader(&self, db: &str, collection: &str, vshard: u32) -> bool {
+        match self.shards.raft(db, collection, vshard).await {
+            Some(r) => r.metrics().borrow_watched().state == openraft::ServerState::Leader,
+            None => false,
         }
+    }
+
+    async fn get_doc(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        doc_id: u64,
+    ) -> Result<Option<Document>> {
+        let txn = self.engine.txns().begin()?;
+        let Some(coll) = self
+            .engine
+            .collection(&txn, db, &shard_coll(collection, vshard))?
+        else {
+            return Ok(None);
+        };
+        coll.get(&txn, ndb_common::ids::DocumentId::from(doc_id))
+    }
+
+    async fn find(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        query_json: &str,
+    ) -> Result<QueryResult> {
+        let name = shard_coll(collection, vshard);
+        let mut txn = self.engine.txns().begin()?;
+        // A shard collection may not exist on this replica yet (no
+        // writes applied) — contributes zero docs.
+        if self.engine.collection(&txn, db, &name)?.is_none() {
+            return Ok(QueryResult {
+                docs: vec![],
+                explain: vec![],
+                scores: None,
+            });
+        }
+        let mut body: serde_json::Value = serde_json::from_str(query_json)
+            .map_err(|e| Error::InvalidInput(format!("find json: {e}")))?;
+        body.as_object_mut()
+            .ok_or_else(|| Error::InvalidInput("find json not an object".into()))?
+            .insert("collection".into(), name.into());
+        QueryEngine::new().find(
+            &self.engine,
+            &mut txn,
+            &body.to_string(),
+            &ExecLimits::default(),
+        )
+    }
+
+    async fn applied(&self, db: &str, collection: &str, vshard: u32) -> Option<u64> {
+        match self.shards.sm(db, collection, vshard).await {
+            Some(sm) => sm.applied_index().ok().flatten(),
+            None => None,
+        }
+    }
+}
+
+/// Trait-object impl so a peer list can mix local + remote replicas.
+#[async_trait::async_trait]
+impl PeerRead for std::sync::Arc<dyn PeerRead> {
+    fn node_id(&self) -> NodeId {
+        (**self).node_id()
+    }
+    async fn hosts(&self, spec: &ShardingSpec, db: &str, collection: &str, vshard: u32) -> bool {
+        (**self).hosts(spec, db, collection, vshard).await
+    }
+    async fn is_leader(&self, db: &str, collection: &str, vshard: u32) -> bool {
+        (**self).is_leader(db, collection, vshard).await
+    }
+    async fn get_doc(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        doc_id: u64,
+    ) -> Result<Option<Document>> {
+        (**self).get_doc(db, collection, vshard, doc_id).await
+    }
+    async fn find(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        query_json: &str,
+    ) -> Result<QueryResult> {
+        (**self).find(db, collection, vshard, query_json).await
+    }
+    async fn applied(&self, db: &str, collection: &str, vshard: u32) -> Option<u64> {
+        (**self).applied(db, collection, vshard).await
+    }
+}
+
+/// Scatter–gather reads over a sharded collection.
+pub struct ShardReader<'a, P: PageIo + Send + Sync + 'static, T: PeerRead> {
+    cluster: &'a Cluster<P>,
+    peers: &'a [T],
+}
+
+impl<'a, P: PageIo + Send + Sync + 'static, T: PeerRead> ShardReader<'a, P, T> {
+    pub fn new(cluster: &'a Cluster<P>, peers: &'a [T]) -> Self {
+        Self { cluster, peers }
     }
 
     fn spec(&self, db: &str, collection: &str) -> Result<ShardingSpec> {
@@ -63,29 +204,29 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardReader<'a, P> {
             .ok_or_else(|| Error::NotFound(format!("{db}/{collection} is not sharded")))
     }
 
-    fn shard_name(collection: &str, vshard: u32) -> String {
-        format!("{collection}/v{vshard}")
-    }
-
     /// Peers hosting a replica of `vshard`, leader first when one is
     /// elected (reads prefer the leader's freshest state but fall back
     /// to any live replica — stale reads are bounded by `freshness`).
-    async fn hosting(&self, db: &str, collection: &str, vshard: u32) -> Vec<&ShardPeer<P>> {
+    async fn hosting(
+        &self,
+        spec: &ShardingSpec,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+    ) -> Vec<&T> {
         let mut hosting = Vec::new();
         let mut leader = None;
         for p in self.peers {
-            match p.shards.raft(db, collection, vshard).await {
-                Some(r) => {
-                    hosting.push(p);
-                    if r.metrics().borrow_watched().state == openraft::ServerState::Leader {
-                        leader = Some(p);
-                    }
-                }
-                None => continue,
+            if !p.hosts(spec, db, collection, vshard).await {
+                continue;
+            }
+            if p.is_leader(db, collection, vshard).await {
+                leader = Some(p);
+            } else {
+                hosting.push(p);
             }
         }
         if let Some(l) = leader {
-            hosting.retain(|p| p.node_id != l.node_id);
             hosting.insert(0, l);
         }
         hosting
@@ -95,16 +236,14 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardReader<'a, P> {
     /// self-routes to its vshard; tries leader-first then remaining
     /// replicas until one returns the document.
     pub async fn get(&self, db: &str, collection: &str, doc_id: u64) -> Result<Option<Document>> {
-        self.spec(db, collection)?;
+        let spec = self.spec(db, collection)?;
         let vshard = doc_id_vshard(doc_id);
-        let name = Self::shard_name(collection, vshard);
-        for p in self.hosting(db, collection, vshard).await {
-            let txn = p.engine.txns().begin()?;
-            let Some(coll) = p.engine.collection(&txn, db, &name)? else {
-                continue;
-            };
-            if let Some(doc) = coll.get(&txn, ndb_common::ids::DocumentId::from(doc_id))? {
-                return Ok(Some(doc));
+        for p in self.hosting(&spec, db, collection, vshard).await {
+            match p.get_doc(db, collection, vshard, doc_id).await {
+                Ok(Some(doc)) => return Ok(Some(doc)),
+                Ok(None) => continue,
+                Err(e) if crate::remote::is_unreachable(&e) => continue,
+                Err(e) => return Err(e),
             }
         }
         Ok(None)
@@ -146,29 +285,34 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardReader<'a, P> {
         let mut explains = Vec::new();
         let mut saw_scores = false;
         for v in 0..spec.vshard_count {
-            let hosts = self.hosting(db, collection, v).await;
-            let peer = hosts.first().ok_or_else(|| {
-                Error::Cluster(format!(
-                    "{db}/{collection} vshard {v}: no replica reachable"
-                ))
-            })?;
-            let name = Self::shard_name(collection, v);
+            let hosts = self.hosting(&spec, db, collection, v).await;
             {
                 let o = body.as_object_mut().expect("checked above");
-                o.insert("collection".into(), name.clone().into());
+                o.insert("collection".into(), shard_coll(collection, v).into());
             }
-            // A shard collection may not exist on this peer yet (no
-            // writes applied) — contributes zero docs.
-            let mut txn = peer.engine.txns().begin()?;
-            if peer.engine.collection(&txn, db, &name)?.is_none() {
-                continue;
+            // Try replicas in order (leader first) — an unreachable peer
+            // is skipped; a real error fails the query.
+            let mut r = None;
+            let mut last_err = None;
+            for peer in &hosts {
+                match peer.find(db, collection, v, &body.to_string()).await {
+                    Ok(res) => {
+                        r = Some(res);
+                        break;
+                    }
+                    Err(e) if crate::remote::is_unreachable(&e) => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            let r = self.qe.find(
-                &peer.engine,
-                &mut txn,
-                &body.to_string(),
-                &ExecLimits::default(),
-            )?;
+            let r = r.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    Error::Cluster(format!(
+                        "{db}/{collection} vshard {v}: no replica reachable"
+                    ))
+                })
+            })?;
             explains.extend(r.explain);
             if let Some(scores) = r.scores {
                 saw_scores = true;
@@ -220,10 +364,8 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardReader<'a, P> {
         for v in 0..spec.vshard_count {
             let mut per = BTreeMap::new();
             for p in self.peers {
-                if let Some(sm) = p.shards.sm(db, collection, v).await {
-                    if let Ok(Some(idx)) = sm.applied_index() {
-                        per.insert(p.node_id, idx);
-                    }
+                if let Some(idx) = p.applied(db, collection, v).await {
+                    per.insert(p.node_id(), idx);
                 }
             }
             out.insert(v, per);
@@ -245,17 +387,12 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardReader<'a, P> {
         let spec = self.spec(db, collection)?;
         let mut out = BTreeMap::new();
         for v in 0..spec.vshard_count {
-            for p in self.hosting(db, collection, v).await {
-                let Some(r) = p.shards.raft(db, collection, v).await else {
-                    continue;
-                };
-                if r.metrics().borrow_watched().state != openraft::ServerState::Leader {
+            for p in self.hosting(&spec, db, collection, v).await {
+                if !p.is_leader(db, collection, v).await {
                     continue;
                 }
-                if let Some(sm) = p.shards.sm(db, collection, v).await {
-                    if let Ok(Some(idx)) = sm.applied_index() {
-                        out.insert(v, (p.node_id, idx));
-                    }
+                if let Some(idx) = p.applied(db, collection, v).await {
+                    out.insert(v, (p.node_id(), idx));
                 }
                 break;
             }
