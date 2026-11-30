@@ -275,9 +275,16 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       full move with doc verification + post-transfer write; seeded
       LearnerCaughtUp record resumed to completion; 4th-node join →
       rebalance redistributes to exact desired sets, no records left.
-- [ ] **P9-W8 Distributed snapshots + cross-shard txns**: consistent
-      multi-shard read points, watermark/freshness metadata (§14);
-      cross-shard transaction scope documented + ADR'd (likely deferred)
+- [x] **P9-W8 Distributed snapshots + cross-shard txns** — ADR-022:
+      per-shard commit clock `(vshard<<48)|log_index` — no global
+      commit point; read levels = leader / bounded-staleness replica
+      (`ShardReader::watermark` = leader applied index per vshard;
+      `freshness` = replica lag in commit units); cluster backup =
+      metadata@config_version + per-vshard snapshots (per-shard
+      consistent, not cluster-atomic); cross-shard txns out of scope —
+      tenant-affinity or saga, 2PC deferred with rationale. Test:
+      watermark assertions — leader ∈ replicas, index > 0, all replica
+      freshness ≤ watermark.
 
 ### Phases 10–11 (not started)
 - [ ] Phase 10 — security: multi-tenancy, RBAC, TLS, encryption, audit

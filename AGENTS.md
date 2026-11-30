@@ -9,7 +9,7 @@ architectural decisions. This file is a working summary, not a replacement.
 
 ## Current state
 
-Phase 9 P9-W1–W7 complete — consensus, membership, shard model,
+Phase 9 P9-W1–W8 complete (phase done) — consensus, membership, shard model,
 replicated writes, scatter–gather reads, failover,
 shard transfer/rebalance (see `docs/progress.md`,
 ADR-008, ADR-009):
@@ -20,7 +20,9 @@ ADR-008, ADR-009):
   change_membership) — kill-1 continue / kill-2 block verified.
   `ShardMover` — CAS-recorded 5-phase transfer (learner catch-up via
   log replay → voter → spec handoff → old removal), resume_transfer,
-  sequential `rebalance` over rendezvous placement.
+  sequential `rebalance` over rendezvous placement. ADR-022: per-shard
+  commit clock, watermark/freshness read levels, per-shard snapshots;
+  cross-shard txns out of scope.
 Phase 9 P9-W1–W4 complete — consensus, membership, shard model,
 replicated write path (see `docs/progress.md`, ADR-008, ADR-009):
 - `SmCommand::DocPut`/`DocDelete` apply into bound shard collections

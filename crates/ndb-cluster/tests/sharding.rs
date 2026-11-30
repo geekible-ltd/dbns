@@ -776,6 +776,18 @@ async fn sharded_reads_scatter_merge() {
         assert_eq!(per.len(), RF as usize, "vshard {v} replica freshness");
         assert!(per.values().all(|&i| i > 0));
     }
+
+    // ── P9-W8 watermark: leader-anchored per-vshard commit index ──
+    let w = reader.watermark(DB, COLL).await.unwrap();
+    // Every vshard that elected a leader reports (leader, applied>0).
+    assert!(!w.is_empty());
+    for &v in &touched {
+        let &(leader, idx) = &w[&v];
+        assert!(spec.replicas_of(v).contains(&leader));
+        assert!(idx > 0);
+        // Every replica's freshness index must be ≤ the watermark.
+        assert!(f[&v].values().all(|r| *r <= idx));
+    }
 }
 
 /// Shared boot: meta cluster + per-vshard groups opened & initialized.

@@ -32,3 +32,4 @@ The spec (§28) pre-allocates this list — add new ADRs beyond ADR-020 as neede
 | ADR-019 | Encryption and key management | proposed |
 | ADR-020 | Cross-platform storage abstraction | proposed |
 | ADR-021 | System catalog, collection metadata and index layout | accepted |
+| ADR-022 | Read consistency, distributed snapshots, cross-shard scope | accepted |

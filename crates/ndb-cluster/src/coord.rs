@@ -230,6 +230,38 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardReader<'a, P> {
         }
         Ok(out)
     }
+
+    /// §14 read-consistency watermark (P9-W8): per vshard, the shard
+    /// LEADER's applied log index — the per-shard commit clock.
+    /// `vshard → (leader, applied_index)`. Bounded-staleness reads
+    /// wait for a replica's `applied_index` to reach this watermark;
+    /// cross-shard atomicity is deliberately out of scope (ADR-022 —
+    /// each watermark is per-shard, there is no global commit point).
+    pub async fn watermark(
+        &self,
+        db: &str,
+        collection: &str,
+    ) -> Result<BTreeMap<u32, (NodeId, u64)>> {
+        let spec = self.spec(db, collection)?;
+        let mut out = BTreeMap::new();
+        for v in 0..spec.vshard_count {
+            for p in self.hosting(db, collection, v).await {
+                let Some(r) = p.shards.raft(db, collection, v).await else {
+                    continue;
+                };
+                if r.metrics().borrow_watched().state != openraft::ServerState::Leader {
+                    continue;
+                }
+                if let Some(sm) = p.shards.sm(db, collection, v).await {
+                    if let Ok(Some(idx)) = sm.applied_index() {
+                        out.insert(v, (p.node_id, idx));
+                    }
+                }
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// `get_path` + `cmp_values` + dir — mirrors the executor's sort_cmp so
