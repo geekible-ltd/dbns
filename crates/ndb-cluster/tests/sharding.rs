@@ -1132,3 +1132,288 @@ fn f_reuse() -> BTreeMap<String, ndb_document::Value> {
     );
     f
 }
+
+/// P9-W7 §4.5: `move_shard` swaps one replica for a new node through
+/// CAS-recorded ownership transitions — docs arrive via raft log
+/// replay, the spec handoff is atomic, the old replica's group closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shard_transfer_moves_ownership() {
+    use ndb_cluster::{ShardMover, ShardPeer, ShardWriter};
+    use ndb_common::ids::DocumentId;
+    use ndb_document::{Document, Value};
+
+    let (_router, nodes, spec) = boot_cluster(4, 2).await;
+    let sgs: Vec<Arc<ShardGroups<MemIo>>> = nodes
+        .iter()
+        .map(|n| n.shards.as_ref().unwrap().clone())
+        .collect();
+    let writer = ShardWriter::new(nodes[0].cluster(), &sgs);
+
+    // Docs on vshard 0.
+    let k0 = key_for_vshard(&spec, 0);
+    let mut f = BTreeMap::new();
+    f.insert("k".to_string(), Value::String("pre-move".into()));
+    let doc = Document::new(DocumentId::new(0), f);
+    let id0 = writer.put(DB, COLL, &k0, &doc).await.unwrap();
+
+    // Move: drop replicas[0]'s host, gain the non-hosting node.
+    let from = spec.replicas_of(0)[0];
+    let to = (1u64..=3)
+        .find(|id| !spec.replicas_of(0).contains(id))
+        .unwrap();
+    let to_node = nodes.iter().find(|n| n.id == to).unwrap();
+
+    let peers: Vec<ShardPeer<MemIo>> = nodes
+        .iter()
+        .map(|n| ShardPeer {
+            node_id: n.id,
+            engine: Arc::clone(n.engine()),
+            shards: Arc::clone(n.shards.as_ref().unwrap()),
+        })
+        .collect();
+    let mover = ShardMover::new(nodes[0].cluster(), &peers);
+    mover.move_shard(DB, COLL, 0, from, to).await.unwrap();
+
+    // Spec handoff: replicas[0] = {other, to} — from swapped for to.
+    let spec2 = nodes[0].cluster().shard_map(DB, COLL).unwrap().unwrap();
+    let expected: Vec<NodeId> = spec
+        .replicas_of(0)
+        .iter()
+        .map(|&id| if id == from { to } else { id })
+        .collect();
+    assert_eq!(spec2.replicas_of(0), expected.as_slice());
+    // The transfer record is dropped on completion.
+    assert!(nodes[0].cluster().metadata().unwrap().transfers.is_empty());
+
+    // The doc made it across via log replay — present on `to`.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let txn = to_node.engine().txns().begin().unwrap();
+        let found = to_node
+            .engine()
+            .collection(&txn, DB, &format!("{COLL}/v0"))
+            .unwrap()
+            .map(|c| c.get(&txn, DocumentId::from(id0)).unwrap().is_some())
+            .unwrap_or(false);
+        if found {
+            break;
+        }
+        assert!(Instant::now() < deadline, "doc never arrived on {to}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The old replica's group is closed locally.
+    assert!(nodes
+        .iter()
+        .find(|n| n.id == from)
+        .unwrap()
+        .shards
+        .as_ref()
+        .unwrap()
+        .raft(DB, COLL, 0)
+        .await
+        .is_none());
+
+    // The old leader (from) is gone — the new set re-elects, then
+    // writes work.
+    let refs: Vec<&TestNode> = nodes.iter().collect();
+    wait_shard_leader(&refs, 0, Duration::from_secs(15)).await;
+    let k1 = key_for_vshard(&spec2, 0);
+    let mut f = BTreeMap::new();
+    f.insert("k".to_string(), Value::String("post-move".into()));
+    let doc = Document::new(DocumentId::new(0), f);
+    writer
+        .put(DB, COLL, &k1, &doc)
+        .await
+        .expect("write after transfer must succeed");
+}
+
+/// P9-W7 §4.5: joining a fourth node then `rebalance` redistributes
+/// vshard replicas onto it — sequential, spec-exact, resumable-safe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shard_rebalance_redistributes() {
+    use ndb_cluster::{ShardMover, ShardPeer};
+    use ndb_common::ids::DocumentId;
+    use ndb_document::{Document, Value};
+
+    let (_router, mut nodes, spec) = boot_cluster(8, 2).await;
+
+    // Node 4 joins: meta-group learner → voter, shard registry ready.
+    let mut n4 = TestNode::create(4);
+    let e4 = n4.engine().clone();
+    n4.cluster = Some(
+        Cluster::join_mem(
+            4,
+            e4.txns_arc(),
+            e4.pool(),
+            Arc::clone(&_router),
+            test_config(),
+        )
+        .await
+        .unwrap(),
+    );
+    nodes[0].cluster().add_member(4, info(4)).await.unwrap();
+    n4.shards = Some(Arc::new(ShardGroups::new(
+        4,
+        Arc::clone(&_router),
+        test_config(),
+    )));
+    nodes.push(n4);
+
+    let peers: Vec<ShardPeer<MemIo>> = nodes
+        .iter()
+        .map(|n| ShardPeer {
+            node_id: n.id,
+            engine: Arc::clone(n.engine()),
+            shards: Arc::clone(n.shards.as_ref().unwrap()),
+        })
+        .collect();
+    let mover = ShardMover::new(nodes[0].cluster(), &peers);
+    let moves = mover.rebalance(DB, COLL).await.unwrap();
+
+    // Expected moves = replica-slots the desired placement changed.
+    let desired = ndb_cluster::place_vshards(&[1, 2, 3, 4], VSHARDS, RF);
+    let mut expected_moves = 0u32;
+    for v in 0..VSHARDS {
+        let cur: std::collections::BTreeSet<NodeId> = spec.replicas_of(v).iter().copied().collect();
+        let want: std::collections::BTreeSet<NodeId> =
+            desired[v as usize].iter().copied().collect();
+        expected_moves += want.difference(&cur).count() as u32;
+    }
+    assert_eq!(
+        moves, expected_moves,
+        "rebalance moved {moves}, want {expected_moves}"
+    );
+
+    // Spec now holds exactly the desired replica SETS (order may
+    // differ — the swap preserves the dropped node's slot position,
+    // and ordering only mattered at group initialization).
+    let spec2 = nodes[0].cluster().shard_map(DB, COLL).unwrap().unwrap();
+    for v in 0..VSHARDS {
+        let mut got = spec2.replicas_of(v).to_vec();
+        got.sort_unstable();
+        let mut want = desired[v as usize].clone();
+        want.sort_unstable();
+        assert_eq!(got, want, "vshard {v} set after rebalance");
+    }
+    // No transfer records left.
+    assert!(nodes[0].cluster().metadata().unwrap().transfers.is_empty());
+
+    // Sanity: a write lands on the post-rebalance owner set.
+    let sgs: Vec<Arc<ShardGroups<MemIo>>> = nodes
+        .iter()
+        .map(|n| n.shards.as_ref().unwrap().clone())
+        .collect();
+    let writer = ndb_cluster::ShardWriter::new(nodes[0].cluster(), &sgs);
+    // Post-move elections may still be settling — wait for every
+    // vshard to have a leader before writing.
+    let refs: Vec<&TestNode> = nodes.iter().collect();
+    for v in 0..VSHARDS {
+        wait_shard_leader(&refs, v, Duration::from_secs(15)).await;
+    }
+    let mut f = BTreeMap::new();
+    f.insert("k".to_string(), Value::String("rebalanced".into()));
+    let doc = Document::new(DocumentId::new(0), f);
+    writer
+        .put(DB, COLL, b"post-rebalance-key", &doc)
+        .await
+        .expect("write after rebalance must succeed");
+}
+
+/// P9-W7 §4.5 resume: simulate a coordinator crash between phases —
+/// the learner join is done + phase recorded, then `resume_transfer`
+/// drives VoterAdded → SpecUpdated → OldRemoved to completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shard_transfer_resumes_mid_phase() {
+    use ndb_cluster::{ShardMover, ShardPeer, ShardWriter, TransferPhase, TransferRecord};
+    use ndb_common::ids::DocumentId;
+    use ndb_document::{Document, Value};
+
+    let (_router, nodes, spec) = boot_cluster(4, 2).await;
+    let sgs: Vec<Arc<ShardGroups<MemIo>>> = nodes
+        .iter()
+        .map(|n| n.shards.as_ref().unwrap().clone())
+        .collect();
+    let writer = ShardWriter::new(nodes[0].cluster(), &sgs);
+    let k0 = key_for_vshard(&spec, 0);
+    let mut f = BTreeMap::new();
+    f.insert("k".to_string(), Value::String("pre-resume".into()));
+    let doc = Document::new(DocumentId::new(0), f);
+    writer.put(DB, COLL, &k0, &doc).await.unwrap();
+
+    let from = spec.replicas_of(0)[0];
+    let to = (1u64..=3)
+        .find(|id| !spec.replicas_of(0).contains(id))
+        .unwrap();
+    let peers: Vec<ShardPeer<MemIo>> = nodes
+        .iter()
+        .map(|n| ShardPeer {
+            node_id: n.id,
+            engine: Arc::clone(n.engine()),
+            shards: Arc::clone(n.shards.as_ref().unwrap()),
+        })
+        .collect();
+
+    // Manual LearnerJoining→LearnerCaughtUp, then "crash" — the record
+    // is left at LearnerCaughtUp for resume_transfer to pick up.
+    let to_node = nodes.iter().find(|n| n.id == to).unwrap();
+    let e = to_node.engine().clone();
+    to_node
+        .shards
+        .as_ref()
+        .unwrap()
+        .open_one(e, DB, COLL, 0)
+        .await
+        .unwrap();
+    let refs: Vec<&TestNode> = nodes.iter().collect();
+    let leader = wait_shard_leader(&refs, 0, Duration::from_secs(15)).await;
+    nodes
+        .iter()
+        .find(|n| n.id == leader)
+        .unwrap()
+        .shards
+        .as_ref()
+        .unwrap()
+        .add_shard_learner(
+            DB,
+            COLL,
+            0,
+            to,
+            ndb_raft::Node {
+                addr: format!("mem://{to}"),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    nodes[0]
+        .cluster()
+        .mutate_meta(|m| {
+            m.transfers.insert(
+                format!("{DB}/{COLL}/0"),
+                TransferRecord {
+                    vshard: 0,
+                    from,
+                    to,
+                    phase: TransferPhase::LearnerCaughtUp,
+                },
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Resume completes the transfer.
+    let mover = ShardMover::new(nodes[0].cluster(), &peers);
+    mover.resume_transfer(DB, COLL, 0).await.unwrap();
+
+    let spec2 = nodes[0].cluster().shard_map(DB, COLL).unwrap().unwrap();
+    let expected: Vec<NodeId> = spec
+        .replicas_of(0)
+        .iter()
+        .map(|&id| if id == from { to } else { id })
+        .collect();
+    assert_eq!(spec2.replicas_of(0), expected.as_slice());
+    assert!(nodes[0].cluster().metadata().unwrap().transfers.is_empty());
+    // Resuming a completed (recordless) transfer is a no-op.
+    mover.resume_transfer(DB, COLL, 0).await.unwrap();
+}

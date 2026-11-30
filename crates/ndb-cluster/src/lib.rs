@@ -32,8 +32,10 @@ use openraft::rt::{Instant as _, WatchReceiver};
 use openraft::Config;
 
 pub mod coord;
+pub mod transfer;
 
 pub use coord::{ShardPeer, ShardReader};
+pub use transfer::{ShardMover, TransferPhase, TransferRecord};
 
 pub use shard::{place_vshards, shard_group, Partitioner, ShardGroups, ShardWriter, ShardingSpec};
 
@@ -95,6 +97,10 @@ pub struct ClusterMetadata {
     /// `"db/collection"`.
     #[serde(default)]
     pub shards: BTreeMap<String, ShardingSpec>,
+    /// §4.5 in-flight shard transfers, keyed `"db/collection/vshard"` —
+    /// phase-recorded so a crashed move resumes (P9-W7).
+    #[serde(default)]
+    pub transfers: BTreeMap<String, crate::transfer::TransferRecord>,
 }
 
 impl ClusterMetadata {
@@ -105,6 +111,7 @@ impl ClusterMetadata {
             config_version: 0,
             nodes: BTreeMap::new(),
             shards: BTreeMap::new(),
+            transfers: BTreeMap::new(),
         }
     }
 
@@ -415,6 +422,30 @@ impl<P: PageIo + Send + Sync + 'static> Cluster<P> {
             .shards
             .get(&format!("{db}/{collection}"))
             .cloned())
+    }
+
+    /// §4.5: rewrite one vshard's replica set in the stored spec — the
+    /// authoritative ownership handoff of a shard transfer (P9-W7).
+    pub async fn set_shard_replicas(
+        &self,
+        db: &str,
+        collection: &str,
+        vshard: u32,
+        replicas: Vec<NodeId>,
+    ) -> Result<()> {
+        let key = format!("{db}/{collection}");
+        self.mutate_meta(move |m| {
+            let spec = m
+                .shards
+                .get_mut(&key)
+                .ok_or_else(|| Error::NotFound(format!("{key} is not sharded")))?;
+            if vshard as usize >= spec.replicas.len() {
+                return Err(Error::InvalidInput(format!("vshard {vshard} out of range")));
+            }
+            spec.replicas[vshard as usize] = replicas.clone();
+            Ok(())
+        })
+        .await
     }
 
     /// Full route: key → (vshard, replica set) per §4.3/§14.

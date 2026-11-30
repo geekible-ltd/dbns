@@ -258,9 +258,23 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       `open_one` → `add_learner` (blocking) → `AddVoters` → writes
       replicate to it; `RemoveVoters`+`RemoveNodes` of a non-leader
       replica → new voter set keeps serving.
-- [ ] **P9-W7 Rebalancing + shard transfer** (§4.5): incremental
-      snapshot+catch-up moves; explicit ownership transitions (no dual-
-      leader writes); resume interrupted transfers; throttling
+- [x] **P9-W7 Rebalancing + shard transfer** (§4.5): `ndb-cluster::
+      transfer` — `ShardMover` driving CAS-recorded ownership
+      transitions: LearnerJoining (open_one + blocking add_learner —
+      log replay carries the docs, no separate doc transfer) →
+      LearnerCaughtUp → VoterAdded (`AddVoters(from∪{to})`) →
+      SpecUpdated (`replicas[v]` CAS = the authoritative handoff) →
+      OldRemoved (`RemoveVoters`+`RemoveNodes` + close_shard). Each
+      phase is written to `ClusterMetadata.transfers` BEFORE it runs —
+      `resume_transfer` continues a crashed move from its recorded
+      phase. The removal phase hunts the leader among the CURRENT
+      membership (a leader commits its own RemoveNodes then steps
+      down — searching the post-set would wait forever). `rebalance`
+      diffs desired rendezvous placement over Active nodes vs spec and
+      moves one vshard at a time — sequential = the throttle. Tests:
+      full move with doc verification + post-transfer write; seeded
+      LearnerCaughtUp record resumed to completion; 4th-node join →
+      rebalance redistributes to exact desired sets, no records left.
 - [ ] **P9-W8 Distributed snapshots + cross-shard txns**: consistent
       multi-shard read points, watermark/freshness metadata (§14);
       cross-shard transaction scope documented + ADR'd (likely deferred)
