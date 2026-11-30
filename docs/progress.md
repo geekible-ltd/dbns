@@ -314,9 +314,47 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       pending), `$group` merge + index-def propagation for shard
       colls, gRPC doc streaming ops on sharded colls.
 
-### Phases 10–11 (not started)
-- [ ] Phase 10 — security: multi-tenancy, RBAC, TLS, encryption, audit
-      (spec §17)
+### Phase 10 — security (spec §17–18) — work items
+- [x] **P10-W1 `ndb-security` core** (§17.1–17.2): tenant/user/role
+      model — `Tenant{name,limits,state}` (limits: max_databases/
+      collections/documents/qps), `User{tenant,password_hash?`
+      (argon2id PHC)`,api_keys,roles,state}`, `RoleDef{tenant,`
+      privileges,builtin}` with `Privilege{resource,actions,`
+      field_rules}` — `ResourcePattern::{Cluster,TenantDbs,Database,`
+      Collection}`, `Action` bitmask (READ/INSERT/UPDATE/DELETE/FIND/
+      SEARCH/CREATE/DROP_COLL/INDEX/DB/USER_ADMIN/BACKUP/ADMIN),
+      `FieldRules{deny,mask}` for field-level restrictions. `Directory`
+      persists records as bincode values under `sec:{t|u|r|db|k}:`
+      keys in the system catalog — writes ride the caller's txn (atomic
+      with the admin op, MVCC-isolated, crash-safe); `sec:db:` records
+      db→tenant ownership for cross-tenant isolation, `sec:k:` is a
+      sha256(api-key)→user index for hash-only key storage (raw key
+      shown once at issue). `bootstrap()` seeds `_ndb`/`default`
+      tenants + builtin `admin`/`readWrite`/`read` roles (builtin
+      `TenantDbs("")` = the principal's own tenant — resolved at check
+      time). Authentication: argon2id password verify (dummy-hash
+      timing equalisation for unknown users) + api-key auth; suspended
+      users/tenants fail closed. `authorize()` unions role privileges,
+      returns merged `FieldRules` on grant, `Err(Security)` on deny —
+      denied-is-error so callers can't skip enforcement; evaluation
+      happens before execution. Tests: 6 — bootstrap seeds, pw/api-key
+      auth, revoke+suspend block, db/collection scope + cross-tenant
+      denial + admin, field-rule merge, txn-atomicity of records.
+      Follow-up: replicate `sec:` records through the cluster meta
+      group (directory is engine-local today); tenant resource-limit
+      accounting (limits stored, enforcement pending); `may_admin`
+      is coarse (cluster-scope only) pending tenant-admin scoping.
+- [ ] P10-W2 auth integration — REST/gRPC principal resolution
+      (password/API-key/session) + `authorize` gates per handler (§17.3)
+- [ ] P10-W3 TLS 1.3 both listeners + mTLS hooks (§16.4, §17.4)
+- [ ] P10-W4 encryption at rest — AES-256-GCM pages + WAL, envelope
+      keys, rotation, KMS (§17.4, ADR-019)
+- [ ] P10-W5 audit logging — tamper-resistant hash-chained records
+      for the §17.5 event list
+- [ ] P10-W6 backup/restore — full + incremental + PITR + encrypted
+      archives + restore validation (§18)
+
+### Phase 11 (not started)
 - [ ] Phase 11 — hardening: rebalancing, backup automation, Ubuntu and
       Windows production validation, large-dataset testing (spec §18, §23)
 
