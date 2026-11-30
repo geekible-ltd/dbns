@@ -19,6 +19,7 @@ ndb-grpc = { path = "../ndb-grpc" }
 ndb-cluster = { path = "../ndb-cluster" }
 ndb-crypto = { path = "../ndb-crypto" }
 ndb-audit = { path = "../ndb-audit" }
+ndb-backup = { path = "../ndb-backup" }
 axum.workspace = true
 axum-server.workspace = true
 rustls.workspace = true

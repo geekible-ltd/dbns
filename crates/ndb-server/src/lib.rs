@@ -19,9 +19,28 @@ use ndb_config::Config;
 use ndb_storage::StorageFile;
 use tracing::{info, warn};
 
+/// Boot-time restore options (§18) — the `--restore*` CLI flags.
+#[derive(Default)]
+pub struct RunOpts {
+    /// Backup directories applied in order before the engine opens —
+    /// a full backup followed by any incrementals (each is just a
+    /// file placement; consistency comes from WAL replay at boot).
+    pub restore: Vec<PathBuf>,
+    /// Point-in-time bound: WAL replay stops above this LSN
+    /// (`recover_until`). `None` = replay everything.
+    pub restore_lsn: Option<u64>,
+}
+
 /// Loads configuration, initialises observability, opens or creates the
 /// engine and serves the REST + gRPC APIs until a shutdown signal.
 pub async fn run(config_path: &Path) -> Result<()> {
+    run_opts(config_path, RunOpts::default()).await
+}
+
+/// [`run`] with restore options (§18) — backup files land in
+/// `storage.path` before the engine opens; WAL replay at boot
+/// produces a consistent database, bounded by `restore_lsn` for PITR.
+pub async fn run_opts(config_path: &Path, opts: RunOpts) -> Result<()> {
     let config = Config::load(config_path)?;
 
     telemetry::init_logging(&config.logging);
@@ -34,8 +53,42 @@ pub async fn run(config_path: &Path) -> Result<()> {
         "ndb-server starting"
     );
 
+    // ---- restore (§18) -----------------------------------------------------
+    // Backup files land before the engine opens — WAL replay then
+    // produces a consistent database. Archives sealed at backup time
+    // need `NDB_BACKUP_KEY` (32B hex/raw, same convention as the
+    // master key).
+    if !opts.restore.is_empty() {
+        let backup_key = match std::env::var("NDB_BACKUP_KEY") {
+            Ok(k) if !k.is_empty() => {
+                Some(ndb_crypto::MasterKey::from_bytes(k.as_bytes()).map_err(|e| {
+                    Error::Config(format!("NDB_BACKUP_KEY: {e}"))
+                })?)
+            }
+            _ => None,
+        };
+        let chain: Vec<&Path> = opts.restore.iter().map(PathBuf::as_path).collect();
+        let rep = ndb_backup::restore_chain(
+            &chain,
+            &config.storage.path,
+            &ndb_backup::RestoreOpts {
+                decrypt_with: backup_key.as_ref(),
+                // Restoring over a live data file is refused — the
+                // admin clears storage.path explicitly first.
+                require_empty: true,
+            },
+        )
+        .map_err(|e| Error::Config(format!("restore: {e}")))?;
+        info!(
+            files = rep.files_restored,
+            wal_segments = rep.wal_seqs.len(),
+            lsn_limit = ?opts.restore_lsn,
+            "restore applied — WAL replay follows at boot"
+        );
+    }
+
     let key_bag = load_key_bag(&config)?;
-    let engine = boot_engine(&config, key_bag.as_ref())?;
+    let engine = boot_engine(&config, key_bag.as_ref(), opts.restore_lsn)?;
     let tls = load_tls(&config)?;
 
     // ---- cluster (§4, P9-W9) -----------------------------------------------
@@ -136,6 +189,16 @@ pub async fn run(config_path: &Path) -> Result<()> {
             format!("boot node={}", config.node.id),
         )
         .map_err(|e| Error::Config(format!("audit log: {e}")))?;
+        if !opts.restore.is_empty() {
+            a.try_emit(
+                ndb_audit::AuditKind::Restore,
+                ndb_audit::AuditOutcome::Success,
+                None,
+                config.storage.path.display().to_string(),
+                format!("{} archives lsn_limit={:?}", opts.restore.len(), opts.restore_lsn),
+            )
+            .map_err(|e| Error::Config(format!("audit log: {e}")))?;
+        }
         info!("audit logging enabled — tamper-evident chain (§17.5)");
         Some(Arc::new(a))
     } else {
@@ -321,6 +384,7 @@ fn load_key_bag(config: &Config) -> Result<Option<ndb_crypto::KeyBag>> {
 fn boot_engine(
     config: &Config,
     key_bag: Option<&ndb_crypto::KeyBag>,
+    lsn_limit: Option<u64>,
 ) -> Result<Arc<ndb_index::Engine<StorageFile>>> {
     std::fs::create_dir_all(&config.storage.path).map_err(Error::Io)?;
     let data_path = config.storage.path.join("data.dbns");
@@ -362,11 +426,12 @@ fn boot_engine(
     } else {
         info!(path = %data_path.display(), "opening existing data file");
         let mut pm = ndb_page::manager::PageManager::open(file)?;
-        let report = ndb_transaction::recover_with(
+        let report = ndb_transaction::recover_until(
             &wal_dir,
             64 * 1024 * 1024,
             &mut pm,
             key_bag.map(|b| b.wal_cipher()),
+            lsn_limit.map(ndb_common::ids::Lsn::new),
         )?;
         info!(
             redone = report.pages_redone,

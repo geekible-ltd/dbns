@@ -1457,6 +1457,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndb-backup"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "ndb-analyzer",
+ "ndb-buffer",
+ "ndb-common",
+ "ndb-crypto",
+ "ndb-document",
+ "ndb-hnsw",
+ "ndb-index",
+ "ndb-page",
+ "ndb-storage",
+ "ndb-transaction",
+ "ndb-vector",
+ "ndb-wal",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "ndb-bm25"
 version = "0.1.0"
 dependencies = [
@@ -1778,10 +1802,12 @@ dependencies = [
  "ndb-aggregation",
  "ndb-analyzer",
  "ndb-audit",
+ "ndb-backup",
  "ndb-buffer",
  "ndb-cluster",
  "ndb-common",
  "ndb-config",
+ "ndb-crypto",
  "ndb-document",
  "ndb-hnsw",
  "ndb-hybrid",
@@ -1833,6 +1859,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "ndb-audit",
+ "ndb-backup",
  "ndb-btree",
  "ndb-buffer",
  "ndb-cluster",

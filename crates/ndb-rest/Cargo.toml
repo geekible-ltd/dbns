@@ -18,6 +18,8 @@ ndb-config = { path = "../ndb-config" }
 ndb-cluster = { path = "../ndb-cluster" }
 ndb-security = { path = "../ndb-security" }
 ndb-audit = { path = "../ndb-audit" }
+ndb-backup = { path = "../ndb-backup" }
+ndb-crypto = { path = "../ndb-crypto" }
 ndb-page = { path = "../ndb-page" }
 ndb-transaction = { path = "../ndb-transaction" }
 ndb-buffer = { path = "../ndb-buffer" }

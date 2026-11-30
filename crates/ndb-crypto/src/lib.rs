@@ -139,7 +139,9 @@ impl Dek {
     }
 
     /// Wraps under `kek`: `nonce(12) || ciphertext(32) || tag(16)`.
-    fn wrap(&self, kek: &MasterKey) -> Vec<u8> {
+    /// `pub` for envelope layers outside the key bag (backup
+    /// archives wrap a per-backup DEK the same way, §18).
+    pub fn wrap(&self, kek: &MasterKey) -> Vec<u8> {
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&kek.0[..]));
         let mut nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
@@ -158,7 +160,9 @@ impl Dek {
         out
     }
 
-    fn unwrap(blob: &[u8], kek: &MasterKey) -> Result<Self> {
+    /// Opens a blob produced by [`Dek::wrap`]. `pub` for envelope
+    /// layers outside the key bag (backup archives, §18).
+    pub fn unwrap(blob: &[u8], kek: &MasterKey) -> Result<Self> {
         if blob.len() != NONCE_LEN + DEK_LEN + TAG_LEN {
             return Err(sec("wrapped DEK has wrong length"));
         }

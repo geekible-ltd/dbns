@@ -1,0 +1,26 @@
+[package]
+name = "ndb-backup"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ndb-common.workspace = true
+ndb-crypto = { path = "../ndb-crypto" }
+ndb-page = { path = "../ndb-page" }
+ndb-storage = { path = "../ndb-storage" }
+ndb-buffer = { path = "../ndb-buffer" }
+ndb-wal = { path = "../ndb-wal" }
+ndb-transaction = { path = "../ndb-transaction" }
+ndb-index = { path = "../ndb-index" }
+ndb-document = { path = "../ndb-document" }
+ndb-analyzer = { path = "../ndb-analyzer" }
+ndb-hnsw = { path = "../ndb-hnsw" }
+ndb-vector = { path = "../ndb-vector" }
+serde.workspace = true
+serde_json.workspace = true
+crc32fast.workspace = true
+rand_core.workspace = true
+tracing.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]

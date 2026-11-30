@@ -233,6 +233,10 @@ where
             post(stress_start::<P>).get(stress_status::<P>),
         )
         .route("/admin/stress/stop", post(stress_stop::<P>))
+        .route("/admin/backup", post(admin_backup::<P>))
+        .route("/admin/backup/verify", post(admin_backup_verify::<P>))
+        .route("/admin/backup/collection", post(admin_backup_collection::<P>))
+        .route("/admin/restore/collection", post(admin_restore_collection::<P>))
         .route("/admin/config", get(admin_config::<P>))
         .route("/admin/storage", get(admin_storage::<P>))
         .route("/admin/txn", get(admin_txn::<P>))
@@ -1774,4 +1778,221 @@ async fn admin_create_tenant<P: PageIo + Send + Sync + 'static>(
         StatusCode::CREATED,
         Json(json!({ "tenant": body.name })),
     ))
+}
+
+// ---- backup / restore admin (§18, gated on Action::BACKUP) ---------------
+
+#[derive(Deserialize)]
+struct BackupBody {
+    /// Parent directory — the backup lands in `dest/backup-<id>/`.
+    dest: String,
+    /// When set, this run is a WAL-shipping incremental on top of that
+    /// previous backup directory.
+    #[serde(default)]
+    incremental_of: Option<String>,
+    /// Seal every archived file under a per-backup DEK wrapped by the
+    /// `NDB_BACKUP_KEY` env key.
+    #[serde(default)]
+    encrypt: bool,
+}
+
+#[derive(Deserialize)]
+struct VerifyBody {
+    /// Backup directory (`.../backup-<id>`) to restore+open in a
+    /// tempdir — the §18 validity gate.
+    src: String,
+    /// Seal key for encrypted archives (defaults to `NDB_BACKUP_KEY`).
+    #[serde(default)]
+    with_backup_key: bool,
+}
+
+#[derive(Deserialize)]
+struct CollBackupBody {
+    database: String,
+    collection: String,
+    /// Destination JSON file (dump) or source file (restore).
+    path: String,
+}
+
+/// `(storage_dir, node_id, page_size)` from the served config.
+fn backup_ctx<P: PageIo + Send + Sync + 'static>(
+    st: &AppState<P>,
+) -> ApiResult<(std::path::PathBuf, String, u32)> {
+    let g = st.config.lock().unwrap();
+    let c = g.as_ref().ok_or_else(|| {
+        ApiError(Error::Internal("server config not exposed".into()))
+    })?;
+    let get = |a: &str, b: &str| {
+        c.get(a)
+            .and_then(|v| v.get(b))
+            .cloned()
+            .ok_or_else(|| ApiError(Error::Internal(format!("config missing {a}.{b}"))))
+    };
+    let path = get("storage", "path")?
+        .as_str()
+        .ok_or_else(|| ApiError(Error::Internal("storage.path not a string".into())))?
+        .to_string();
+    let node = get("node", "id")?
+        .as_str()
+        .unwrap_or("node")
+        .to_string();
+    let page = get("storage", "page_size")?
+        .as_u64()
+        .unwrap_or(16384) as u32;
+    Ok((path.into(), node, page))
+}
+
+/// `NDB_BACKUP_KEY` env → MasterKey (hex or raw 32B).
+fn backup_key() -> ApiResult<Option<ndb_crypto::MasterKey>> {
+    match std::env::var("NDB_BACKUP_KEY") {
+        Ok(k) if !k.is_empty() => ndb_crypto::MasterKey::from_bytes(k.as_bytes())
+            .map(Some)
+            .map_err(|e| ApiError(Error::InvalidInput(format!("NDB_BACKUP_KEY: {e}")))),
+        _ => Ok(None),
+    }
+}
+
+/// `POST /admin/backup` — `{dest, incremental_of?, encrypt?}`. Runs on
+/// a blocking thread; the copy is fuzzy-consistent via WAL ordering.
+async fn admin_backup<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<BackupBody>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::BACKUP, "_ndb", None)?;
+    let (storage, node_id, page_size) = backup_ctx(&st)?;
+    let engine = Arc::clone(&st.engine);
+    let kek = if body.encrypt { backup_key()? } else { None };
+    let dest: std::path::PathBuf = body.dest.clone().into();
+    let prev = body.incremental_of.clone().map(std::path::PathBuf::from);
+    let dir = tokio::task::spawn_blocking(move || {
+        let opts = ndb_backup::CreateOpts {
+            engine: &engine,
+            storage_dir: &storage,
+            node_id,
+            encrypt_with: kek.as_ref(),
+            page_size,
+        };
+        match prev {
+            Some(p) => ndb_backup::incremental(&dest, &p, &opts),
+            None => ndb_backup::full(&dest, &opts),
+        }
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(format!("backup task: {e}"))))?
+    .map_err(ApiError::from)?;
+    st.audit(
+        AuditKind::Backup,
+        AuditOutcome::Success,
+        Some(&p.0),
+        dir.display().to_string(),
+        if body.incremental_of.is_some() {
+            "incremental"
+        } else {
+            "full"
+        },
+    );
+    let m = ndb_backup::Manifest::load(&dir).map_err(ApiError::from)?;
+    Ok(Json(serde_json::to_value(m).unwrap_or_default()))
+}
+
+/// `POST /admin/backup/verify` — `{src, with_backup_key?}`. Restores
+/// into a tempdir, replays WAL, scans the catalog (§18 validity gate).
+/// `NDB_MASTER_KEY` is needed when the source was at-rest-encrypted.
+async fn admin_backup_verify<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<VerifyBody>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::BACKUP, "_ndb", None)?;
+    let bkey = if body.with_backup_key { backup_key()? } else { None };
+    let dkey = match std::env::var("NDB_MASTER_KEY") {
+        Ok(k) if !k.is_empty() => ndb_crypto::MasterKey::from_bytes(k.as_bytes())
+            .map(Some)
+            .map_err(|e| ApiError(Error::InvalidInput(format!("NDB_MASTER_KEY: {e}"))))?,
+        _ => None,
+    };
+    let src: std::path::PathBuf = body.src.clone().into();
+    let rep = tokio::task::spawn_blocking(move || {
+        ndb_backup::verify(
+            &src,
+            &ndb_backup::VerifyOpts {
+                decrypt_with: bkey.as_ref(),
+                data_master: dkey.as_ref(),
+                pool_bytes: 64 * 1024 * 1024,
+                wal_segment_size: 64 * 1024 * 1024,
+            },
+        )
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(format!("verify task: {e}"))))?
+    .map_err(ApiError::from)?;
+    st.audit(
+        AuditKind::Backup,
+        AuditOutcome::Success,
+        Some(&p.0),
+        &body.src,
+        format!("verify ok dbs={} colls={}", rep.databases, rep.collections),
+    );
+    Ok(Json(json!({
+        "valid": true,
+        "databases": rep.databases,
+        "collections": rep.collections,
+        "wal_segments": rep.wal_seqs.len(),
+        "pages_redone": rep.pages_redone,
+        "pages_undone": rep.pages_undone,
+    })))
+}
+
+/// `POST /admin/backup/collection` — `{database, collection, path}`:
+/// logical JSON dump of schema + index defs + documents.
+async fn admin_backup_collection<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<CollBackupBody>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::BACKUP, &body.database, Some(&body.collection))?;
+    let engine = Arc::clone(&st.engine);
+    let (db, coll, path) = (body.database.clone(), body.collection.clone(), body.path.clone());
+    let n = tokio::task::spawn_blocking(move || {
+        ndb_backup::collection::dump(&engine, &db, &coll, &std::path::PathBuf::from(path))
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(format!("dump task: {e}"))))?
+    .map_err(ApiError::from)?;
+    st.audit(
+        AuditKind::Backup,
+        AuditOutcome::Success,
+        Some(&p.0),
+        format!("{}/{}", body.database, body.collection),
+        format!("collection dump → {} ({} docs)", body.path, n),
+    );
+    Ok(Json(json!({ "documents": n, "path": body.path })))
+}
+
+/// `POST /admin/restore/collection` — `{database, collection, path}`:
+/// recreate the collection (+indexes) and re-insert the dump's docs
+/// in one transaction. `collection` may rename on restore.
+async fn admin_restore_collection<P: PageIo + Send + Sync + 'static>(
+    State(st): State<Arc<AppState<P>>>,
+    p: Extension<Principal>,
+    Json(body): Json<CollBackupBody>,
+) -> ApiResult<Json<J>> {
+    st.gate(&p.0, Action::BACKUP, &body.database, Some(&body.collection))?;
+    let engine = Arc::clone(&st.engine);
+    let (db, coll, path) = (body.database.clone(), body.collection.clone(), body.path.clone());
+    let n = tokio::task::spawn_blocking(move || {
+        ndb_backup::collection::restore(&engine, &db, &coll, &std::path::PathBuf::from(path))
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(format!("restore task: {e}"))))?
+    .map_err(ApiError::from)?;
+    st.audit(
+        AuditKind::Restore,
+        AuditOutcome::Success,
+        Some(&p.0),
+        format!("{}/{}", body.database, body.collection),
+        format!("collection restore ← {} ({} docs)", body.path, n),
+    );
+    Ok(Json(json!({ "documents": n })))
 }

@@ -22,7 +22,7 @@ use ndb_common::error::Error;
 use ndb_common::ids::{CommitSequence, Lsn, PageId, TransactionId};
 use ndb_page::manager::{PageIo, PageManager};
 use ndb_page::page::PageType;
-use ndb_wal::{Wal, WalRecord};
+use ndb_wal::{ScannedRecord, Wal, WalRecord};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -591,14 +591,32 @@ pub fn recover_with<P: PageIo>(
     mgr: &mut PageManager<P>,
     wal_cipher: Option<ndb_crypto::FileCipher>,
 ) -> ndb_common::Result<RecoveryReport> {
+    recover_until(wal_dir, segment_size, mgr, wal_cipher, None)
+}
+
+/// [`recover_with`] bounded by an LSN — point-in-time recovery
+/// (spec §18). Records with `lsn > limit` are invisible to both the
+/// committed-set scan and undo/redo, so a transaction committed
+/// *after* the limit gets its earlier updates undone like any other
+/// uncommitted writer.
+pub fn recover_until<P: PageIo>(
+    wal_dir: &Path,
+    segment_size: u64,
+    mgr: &mut PageManager<P>,
+    wal_cipher: Option<ndb_crypto::FileCipher>,
+    lsn_limit: Option<Lsn>,
+) -> ndb_common::Result<RecoveryReport> {
     let (wal, rec) = match wal_cipher {
         Some(c) => Wal::open_encrypted(wal_dir, segment_size, c)?,
         None => Wal::open(wal_dir, segment_size)?,
     };
+    let in_window = |r: &ScannedRecord| lsn_limit.is_none_or(|l| r.lsn <= l);
 
     let mut committed: std::collections::HashSet<u64> = [SYSTEM_TXN.get()].into_iter().collect();
     for r in &rec.records {
-        if let WalRecord::Commit = r.record {
+        if let WalRecord::Commit = r.record
+            && in_window(r)
+        {
             committed.insert(r.txn.get());
         }
     }
@@ -606,6 +624,9 @@ pub fn recover_with<P: PageIo>(
     let mut undo: HashMap<PageId, Vec<u8>> = HashMap::new();
     let mut redo: HashMap<PageId, Vec<u8>> = HashMap::new();
     for r in &rec.records {
+        if !in_window(r) {
+            continue;
+        }
         if let WalRecord::PageUpdate {
             page_id,
             before,
@@ -632,16 +653,16 @@ pub fn recover_with<P: PageIo>(
     mgr.sync()?;
 
     // Record a checkpoint covering everything replayed so the next open
-    // starts fast and old segments can be retired.
-    if rec.next_lsn > 1 {
-        wal.append(
-            SYSTEM_TXN,
-            WalRecord::Checkpoint {
-                lsn: Lsn::new(rec.next_lsn - 1),
-            },
-        )?;
+    // starts fast and old segments can be retired. Under a PITR limit
+    // the checkpoint marks the limit, not the true head.
+    let head = match lsn_limit {
+        Some(l) => l.min(Lsn::new(rec.next_lsn.saturating_sub(1))),
+        None => Lsn::new(rec.next_lsn.saturating_sub(1)),
+    };
+    if head.get() > 0 {
+        wal.append(SYSTEM_TXN, WalRecord::Checkpoint { lsn: head })?;
         wal.flush()?;
-        report.segments_retired = wal.retire_before(Lsn::new(rec.next_lsn - 1))?;
+        report.segments_retired = wal.retire_before(head)?;
     }
     Ok(report)
 }

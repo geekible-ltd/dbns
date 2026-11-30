@@ -452,8 +452,44 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       (external SIEM export is the only defence against full-file
       rewrite — documented in the module docs), admin tail-query
       endpoint, log rotation, login rate-limiting.
-- [ ] P10-W6 backup/restore — full + incremental + PITR + encrypted
-      archives + restore validation (§18)
+- [x] **P10-W6 backup/restore** (§18): `ndb-backup` — physical
+      backups over the storage dir. Full = checkpoint → copy
+      `data.dbns` + `data.dbns.tags` + WAL segments + `ndb.keys` +
+      `audit.*` + manifest (kind/id/created/entries + wal tip LSN +
+      crc32 per file). Incremental = WAL segments `>= prev.tip`
+      whose `crc32_file` changed — required because unbounded
+      segments (`wal_segment_size: 0`) grow in place, so
+      seq-greater-than-tip alone misses new writes; reshipping
+      changed segments is safe since WAL is append-only (newer is
+      a superset). Sealed archives encrypt payloads under a backup
+      key (refuses to open without it). `verify_dir` = dry-run
+      restore into a scratch dir + `recover_with` + catalog scan —
+      the §18 validity gate. `open_restored` exposes the restored
+      engine for tests.
+      `ndb-transaction::recover_with(dir, opts, cipher, lsn_bound)`
+      bounds redo/undo by LSN — that's PITR: WAL records past the
+      bound exist but never reach the pages. `Dek::wrap`/`unwrap`
+      made pub for archive envelopes.
+      `collection.rs` — logical per-collection dump/restore as
+      JSON through engine APIs: schema + index defs (secondary/
+      text/vector; analyzer cfgs round-trip through
+      `Analyzer::encode_cfg`/`decode_cfg`) + docs; restore
+      recreates defs via `create_index`/`create_text_index`/
+      `create_vector_index` then bulk-inserts.
+      `ndb-server` — `--restore <dir>` (repeatable, applied as a
+      chain into a fresh `storage.path` before `boot_engine`) +
+      `--restore-lsn <lsn>` (PITR bound); restore is audited.
+      `ndb-rest` — `/admin/backup`, `/admin/backup/verify`,
+      `/admin/backup/collection`, `/admin/restore/collection`; all
+      `Action::BACKUP`-gated, `spawn_blocking`-isolated, audited.
+      Tests: 5 crate tests (full+verify, incremental chain replays
+      new writes, sealed key refusal, collection roundtrip, wrong-
+      key sealed refusal) + e2e `tests/backup.rs` — real server:
+      REST backup → verify → `--restore` chain → docs intact;
+      `--restore-lsn` hides post-bound writes. Cluster metadata
+      rides `data.dbns` automatically (meta raft state is in the
+      catalog) — no extra work. Follow-ups: scheduled backups
+      (Phase 11), archive-compression, cross-version restore.
 
 ### Phase 11 (not started)
 - [ ] Phase 11 — hardening: rebalancing, backup automation, Ubuntu and
