@@ -26,7 +26,7 @@ WORKERS  ?= 8
 DURATION ?= 15
 SEED     ?= 500
 
-.PHONY: help dev server ui build test check fmt clean clean-data setup stress stress-stop
+.PHONY: help dev server ui build test bench bench-driver check fmt clean clean-data setup stress stress-stop
 
 help: ## List targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -60,6 +60,12 @@ ui: ui/node_modules ## Run the UI dev server only
 
 test: ## Run the full workspace test suite
 	$(CARGO) test --workspace
+
+bench: ## Criterion harnesses (storage / engine / search)
+	$(CARGO) bench -p ndb-bench
+
+bench-driver: ## Build the live-server workload driver (ndb-bench load|run)
+	$(CARGO) build --release -p ndb-bench
 
 stress: ## Stress-run a running server via its own gRPC (make dev/server first)
 	@echo "stress: workers=$(WORKERS) duration=$(DURATION)s seed=$(SEED) → $(REST)/api/v1/admin/stress"

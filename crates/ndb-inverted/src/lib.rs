@@ -73,6 +73,14 @@ fn term_key(field_id: u16, term: &str) -> Vec<u8> {
     k
 }
 
+/// Term keys are `T‖field_id‖term` — a term longer than the B+Tree key
+/// budget is skipped on write and reads as empty rather than failing the
+/// whole document (real corpora contain overlong tokens: URLs, hashes,
+/// concatenations — none should make a doc unindexable or a search fail).
+fn fits_term_key(field_id: u16, term: &str) -> bool {
+    term_key(field_id, term).len() <= ndb_btree::MAX_KEY_SIZE
+}
+
 fn stats_key(doc_id: u64) -> Vec<u8> {
     let mut k = vec![b'S'];
     k.extend_from_slice(&doc_id.to_be_bytes());
@@ -179,6 +187,9 @@ impl InvertedIndex {
                 by_term.entry(t.text.as_str()).or_default().push(t.position);
             }
             for (term, positions) in by_term {
+                if !fits_term_key(f.field_id, term) {
+                    continue;
+                }
                 Self::append_posting(
                     txn,
                     pool,
@@ -223,6 +234,9 @@ impl InvertedIndex {
                 terms.insert(t.text.as_str());
             }
             for term in terms {
+                if !fits_term_key(f.field_id, term) {
+                    continue;
+                }
                 let key = term_key(f.field_id, term);
                 let postings: Vec<Posting> =
                     Self::postings(txn, pool, index_tree, f.field_id, term)?
@@ -253,6 +267,9 @@ impl InvertedIndex {
         field_id: u16,
         term: &str,
     ) -> ndb_common::Result<Vec<Posting>> {
+        if !fits_term_key(field_id, term) {
+            return Ok(Vec::new());
+        }
         let Some(raw) = txn.get_in(index_tree, &term_key(field_id, term))? else {
             return Ok(Vec::new());
         };

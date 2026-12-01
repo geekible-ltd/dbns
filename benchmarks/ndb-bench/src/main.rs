@@ -1,0 +1,361 @@
+//! `ndb-bench` — workload driver against a live NDB server (spec §23).
+//! Exercises the REST surface — works identically against a single node
+//! or a clustered deployment (point `--url` at any node's listener).
+//!
+//! ```text
+//! ndb-bench load --url http://localhost:7700 --db bench --coll docs --docs 100000
+//! ndb-bench run  --url http://localhost:7700 --db bench --coll docs \
+//!     --workload pk --max-id 100000 --concurrency 16 --duration 30
+//! ndb-bench run  --workload find|search|mixed ...
+//! ```
+//! Reports P50/P95/P99 latency, throughput and error counts — the
+//! numbers to compare against the §23.2 targets.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(name = "ndb-bench", about = "NDB workload driver (spec §23)")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Bulk-load documents into `{db}.{coll}`.
+    Load(LoadArgs),
+    /// Run a read/write workload and report latency percentiles.
+    Run(RunArgs),
+}
+
+#[derive(Parser)]
+struct Common {
+    /// Base URL of the REST listener (include /api/v1 prefix omitted here).
+    #[arg(long, default_value = "http://127.0.0.1:7700")]
+    url: String,
+    #[arg(long, default_value = "bench")]
+    db: String,
+    #[arg(long, default_value = "docs")]
+    coll: String,
+    /// Bearer token / API key when auth is enabled.
+    #[arg(long)]
+    token: Option<String>,
+}
+
+#[derive(Parser)]
+struct LoadArgs {
+    #[command(flatten)]
+    common: Common,
+    /// Number of documents to insert.
+    #[arg(long, default_value = "100000")]
+    docs: u64,
+    /// Documents per bulk request.
+    #[arg(long, default_value = "500")]
+    batch: u64,
+    /// Average document size in bytes (spec §23.1: 10 KB average).
+    #[arg(long, default_value = "1000")]
+    doc_size: usize,
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+enum Workload {
+    /// Primary-key GETs — §23.2 target P95 <5 ms.
+    Pk,
+    /// Indexed equality find — §23.2 target P95 <10 ms.
+    Find,
+    /// Full-text search — §23.2 target P95 <50 ms.
+    Search,
+    /// Mixed: 80% pk, 15% find, 5% search.
+    Mixed,
+}
+
+#[derive(Parser)]
+struct RunArgs {
+    #[command(flatten)]
+    common: Common,
+    #[arg(long, value_enum)]
+    workload: Workload,
+    /// Highest document id to query (ids start at 1).
+    #[arg(long)]
+    max_id: u64,
+    /// Concurrent client tasks.
+    #[arg(long, default_value = "16")]
+    concurrency: usize,
+    /// Run duration in seconds.
+    #[arg(long, default_value = "30")]
+    duration: u64,
+    /// Query term for search workload.
+    #[arg(long, default_value = "quick brown fox")]
+    query: String,
+    /// Field to equality-match for find workload.
+    #[arg(long, default_value = "age")]
+    field: String,
+}
+
+fn api(common: &Common) -> String {
+    format!("{}/api/v1", common.url.trim_end_matches('/'))
+}
+
+fn client(common: &Common) -> reqwest::Result<reqwest::Client> {
+    let mut h = reqwest::header::HeaderMap::new();
+    if let Some(t) = &common.token {
+        h.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {t}").parse().unwrap(),
+        );
+    }
+    reqwest::Client::builder()
+        .default_headers(h)
+        .pool_max_idle_per_host(64)
+        .build()
+}
+
+fn bench_doc(i: u64, doc_size: usize) -> serde_json::Value {
+    let city = ["london", "paris", "tokyo", "berlin", "sydney"][(i % 5) as usize];
+    // Word-salad padding — a repeating word mix so the body exercises the
+    // text index realistically (a single repeated char would tokenise as
+    // one overlong term).
+    const WORDS: [&str; 12] = [
+        "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog",
+        "lorem", "ipsum", "dolor", "amet",
+    ];
+    let mut body = format!("the quick brown fox jumps over the lazy dog entry {i} ");
+    let mut w = i as usize;
+    while body.len() < doc_size {
+        body.push_str(WORDS[w % WORDS.len()]);
+        body.push(' ');
+        w = w.wrapping_mul(31).wrapping_add(7);
+    }
+    body.truncate(doc_size);
+    json!({
+        "name": format!("user{i}"),
+        "age": 18 + (i % 80),
+        "email": format!("user{i}@example.com"),
+        "city": city,
+        "body": body,
+    })
+}
+
+async fn load(a: &LoadArgs) -> reqwest::Result<()> {
+    let base = api(&a.common);
+    let http = client(&a.common)?;
+    let coll = format!("{}/collections/{}/{}", base, a.common.db, a.common.coll);
+
+    // Idempotent bootstrap — 4xx on "already exists" is fine.
+    let _ = http
+        .post(format!("{base}/databases"))
+        .json(&json!({"name": a.common.db}))
+        .send()
+        .await?;
+    let _ = http
+        .post(format!("{base}/databases/{}/collections", a.common.db))
+        .json(&json!({"name": a.common.coll}))
+        .send()
+        .await?;
+
+    let t0 = Instant::now();
+    let mut done = 0u64;
+    let mut i = 0u64;
+    while i < a.docs {
+        let n = a.batch.min(a.docs - i);
+        let ops: Vec<_> = (0..n)
+            .map(|k| json!({"insert": bench_doc(i + k, a.doc_size)}))
+            .collect();
+        let r = http
+            .post(format!("{coll}/documents/bulk"))
+            .json(&json!({"ops": ops}))
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            eprintln!("bulk failed {status}: {body}");
+            std::process::exit(1);
+        }
+        done += n;
+        i += n;
+        if done % 10_000 < a.batch {
+            eprintln!("loaded {done}/{} ({:.0} docs/s)", a.docs, done as f64 / t0.elapsed().as_secs_f64());
+        }
+    }
+    let el = t0.elapsed();
+    println!(
+        "loaded {done} docs in {:.1}s ({:.0} docs/s avg)",
+        el.as_secs_f64(),
+        done as f64 / el.as_secs_f64()
+    );
+
+    // Indexes the `run` workloads need: `find` uses a secondary index on
+    // the match field, `search` needs a text index on `body`. Both are
+    // online builds (§8.1) — poll status until ready.
+    for (name, kind) in [("by_age", "secondary"), ("body_txt", "text")] {
+        let body = if kind == "secondary" {
+            json!({"name": name, "kind": "secondary", "fields": ["age"]})
+        } else {
+            json!({"name": name, "kind": "text", "fields": [{"field": "body"}]})
+        };
+        let r = http
+            .post(format!("{coll}/indexes"))
+            .json(&body)
+            .send()
+            .await?;
+        if !r.status().is_success() && r.status() != reqwest::StatusCode::ACCEPTED {
+            eprintln!("index {name} create: {} {}", r.status(), r.text().await.unwrap_or_default());
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(600);
+    for name in ["by_age", "body_txt"] {
+        loop {
+            let r = http
+                .get(format!("{coll}/indexes/{name}"))
+                .send()
+                .await?;
+            let status = r
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|j| j.get("status").and_then(|s| s.as_str()).map(String::from))
+                .unwrap_or_default();
+            if status == "ready" {
+                println!("index {name}: ready");
+                break;
+            }
+            if status == "failed" || Instant::now() > deadline {
+                eprintln!("index {name}: {status} — search/find runs will error");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    println!("note: pk ids are server-assigned sequentially; verify the range with --max-id before `run`");
+    Ok(())
+}
+
+/// One operation against the REST surface. Returns the observed latency.
+async fn one_op(
+    http: &reqwest::Client,
+    a: &RunArgs,
+    seq: u64,
+) -> Result<Duration, String> {
+    let base = api(&a.common);
+    let coll = format!("{}/collections/{}/{}", base, a.common.db, a.common.coll);
+    // Cheap deterministic spread across the id space.
+    let id = seq.wrapping_mul(2654435761) % a.max_id + 1;
+    let t0 = Instant::now();
+    let r = match a.workload {
+        Workload::Pk | Workload::Mixed if matches!(a.workload, Workload::Pk) || seq % 20 < 16 => {
+            http.get(format!("{coll}/documents/{id}")).send().await
+        }
+        Workload::Find | Workload::Mixed if matches!(a.workload, Workload::Find) || seq % 20 < 19 => {
+            http.post(format!("{coll}/query"))
+                .json(&json!({"filter": {a.field.clone(): 18 + (seq % 80)}}))
+                .send()
+                .await
+        }
+        _ => {
+            http.post(format!("{coll}/search"))
+                .json(&json!({"query": a.query, "top_k": 10}))
+                .send()
+                .await
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    let el = t0.elapsed();
+    if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND && matches!(a.workload, Workload::Pk) {
+        Ok(el)
+    } else {
+        Err(format!("{} {}", r.status(), r.text().await.unwrap_or_default()))
+    }
+}
+
+fn percentile(sorted: &[u64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[i] as f64 / 1000.0 // µs → ms
+}
+
+async fn run(a: &RunArgs) -> reqwest::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(a.duration);
+    let errors = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+
+    for w in 0..a.concurrency {
+        let http = client(&a.common)?;
+        let a = a.clone_for_worker();
+        let errors = Arc::clone(&errors);
+        handles.push(tokio::spawn(async move {
+            let mut lat_us: Vec<u64> = Vec::with_capacity(8192);
+            let mut seq = w as u64;
+            while Instant::now() < deadline {
+                seq += a.concurrency as u64;
+                match one_op(&http, &a, seq).await {
+                    Ok(d) => lat_us.push(d.as_micros() as u64),
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            lat_us
+        }));
+    }
+
+    let mut all: Vec<u64> = Vec::new();
+    for h in handles {
+        all.extend(h.await.unwrap_or_default());
+    }
+    all.sort_unstable();
+    let errs = errors.load(Ordering::Relaxed);
+    let total = all.len() as u64 + errs;
+    let thr = all.len() as f64 / a.duration as f64;
+
+    println!("workload   : {:?}", a.workload);
+    println!("concurrency: {}", a.concurrency);
+    println!("duration   : {}s", a.duration);
+    println!("ops        : {total} ({} ok, {errs} errors)", all.len());
+    println!("throughput : {thr:.0} ops/s");
+    println!(
+        "latency    : P50 {:.2} ms | P95 {:.2} ms | P99 {:.2} ms | max {:.2} ms",
+        percentile(&all, 0.50),
+        percentile(&all, 0.95),
+        percentile(&all, 0.99),
+        all.last().copied().unwrap_or(0) as f64 / 1000.0,
+    );
+    if errs > 0 {
+        println!("note       : {errs} errors excluded from percentiles — check server logs");
+    }
+    Ok(())
+}
+
+// `RunArgs` isn't Clone via derive because of the enum; tiny helper.
+impl RunArgs {
+    fn clone_for_worker(&self) -> Self {
+        Self {
+            common: Common {
+                url: self.common.url.clone(),
+                db: self.common.db.clone(),
+                coll: self.common.coll.clone(),
+                token: self.common.token.clone(),
+            },
+            workload: self.workload.clone(),
+            max_id: self.max_id,
+            concurrency: self.concurrency,
+            duration: self.duration,
+            query: self.query.clone(),
+            field: self.field.clone(),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> reqwest::Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Load(a) => load(&a).await,
+        Cmd::Run(a) => run(&a).await,
+    }
+}

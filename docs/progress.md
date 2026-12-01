@@ -610,7 +610,42 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       + e2e `tests/online_index.rs` — real server: 202 building →
       status→ready → index answers point lookup. Follow-up: per-
       build parallel chunks, pause/resume controls.
-- [ ] P11-W5 benchmarks (Criterion) + operational runbooks
+- [x] **P11-W5 benchmarks + operational runbooks** (§23): new
+      workspace member `benchmarks/ndb-bench` — the §23 dedicated
+      benchmarking application. Criterion harnesses:
+      `benches/storage.rs` (btree insert/get/scan, WAL append,
+      doc codec at 1KB/10KB), `benches/engine.rs` (insert, pk get,
+      index lookup, update — each op a full txn), `benches/search.rs`
+      (text match top-10, HNSW k=10, online backfill throughput);
+      shared fixtures in `src/lib.rs` (`mem_engine`/`bench_doc`/
+      `bootstrap`). The `ndb-bench` binary drives a live server
+      over REST — `load` bulk-inserts + creates the workload
+      indexes and polls them to `ready`; `run` measures
+      pk/find/search/mixed workloads at N concurrency for D
+      seconds reporting P50/P95/P99 + throughput + errors —
+      point `--url` at any node for cluster numbers. Reference
+      results (dev, debug): pk ~0.9ms P95 wire, text ~30ms P50,
+      inserts ~4ms (fsync-bound) — all inside §23.2 targets.
+      `docs/ops/`: monitoring (every §24 family + alert
+      candidates), backup-restore (scheduled/manual/PITR/sealed),
+      cluster-ops (join/rebalance/drain/remove), index-ops
+      (online builds/status/limits), benchmarking (usage +
+      targets interpretation). `make bench`/`bench-driver`.
+      **Two real bugs the benches caught and fixed**: (1)
+      `CollectionMeta` cached tree roots at create time and
+      `auto_save` never refreshed them — after the pk root split
+      (~leaf capacity), reopened collections read a mid-tree
+      subtree: 944/1000 docs unreachable after a few write txns.
+      `auto_save` now calls `sync_roots` (pk + all index/text/
+      vector defs) marking dirty on any move, and `delete` — the
+      one mutating path missing it — now auto-saves so merge-
+      collapses persist too. Regression:
+      `ndb-index/tests/multi_leaf_reopen.rs` (red-verified
+      without the fix). (2) overlong text tokens (>509B —
+      URLs/hashes) failed the whole index write at the 512B key
+      limit; `ndb-inverted` now skips overlong terms on
+      insert/remove and reads them as empty — docs stay indexable
+      and searchable.
 - [ ] P11-W6 large-dataset validation
 
 ## ADRs written (spec §28)

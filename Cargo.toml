@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "benchmarks/ndb-bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -62,6 +62,7 @@ clap = { version = "4", features = ["derive"] }
 # Checksums
 crc32fast = "1"
 
-# Testing
+# Testing / benchmarking
 proptest = "1"
 tempfile = "3"
+criterion = "0.8"

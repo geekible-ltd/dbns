@@ -147,11 +147,57 @@ impl<P: PageIo> Collection<P> {
 
     /// Rewrites the collection's catalog entry when meta changed.
     fn auto_save(&mut self, txn: &mut Transaction<'_, P>) -> ndb_common::Result<()> {
+        self.sync_roots();
         if self.dirty {
             txn.insert_in(&self.catalog, &self.catalog_key, &self.meta.encode())?;
             self.dirty = false;
         }
         Ok(())
+    }
+
+    /// Copies each live `BTree`'s current root into the persisted def.
+    /// Roots move on every split and merge — without this the catalog
+    /// keeps whatever page was a root at create/last-save time, and a
+    /// reopened collection reads a mid-tree subtree: most entries
+    /// unreachable, later writes corrupt the split structure. Any root
+    /// that differs marks the meta dirty so the move is persisted.
+    fn sync_roots(&mut self) {
+        let r = self.pk.root_id();
+        if r != self.meta.pk_root {
+            self.meta.pk_root = r;
+            self.dirty = true;
+        }
+        for (def, tree) in self.meta.indexes.iter_mut().zip(self.index_trees.iter()) {
+            let r = tree.root_id();
+            if def.root != r {
+                def.root = r;
+                self.dirty = true;
+            }
+        }
+        for (def, tree) in self
+            .meta
+            .text_indexes
+            .iter_mut()
+            .zip(self.text_trees.iter())
+        {
+            let r = tree.root_id();
+            if def.root != r {
+                def.root = r;
+                self.dirty = true;
+            }
+        }
+        for (def, tree) in self
+            .meta
+            .vector_indexes
+            .iter_mut()
+            .zip(self.vector_trees.iter())
+        {
+            let r = tree.root_id();
+            if def.root != r {
+                def.root = r;
+                self.dirty = true;
+            }
+        }
     }
 
     /// Collection metadata (mutable — index admin and the doc-id counter
@@ -284,7 +330,9 @@ impl<P: PageIo> Collection<P> {
         self.remove_index_entries(txn, &old)?;
         self.remove_text_entries(txn, &old)?;
         self.remove_vector_entries(txn, &old)?;
-        txn.delete_in(&self.pk, &Self::pk_key(id))
+        let removed = txn.delete_in(&self.pk, &Self::pk_key(id))?;
+        self.auto_save(txn)?;
+        Ok(removed)
     }
 
     /// Bulk insertion (spec §7.2): many documents in the caller's one

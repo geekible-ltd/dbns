@@ -1,0 +1,40 @@
+[package]
+name = "ndb-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Benchmarking application (spec §23): Criterion harnesses plus a live-server workload driver"
+
+[dependencies]
+ndb-btree = { path = "../../crates/ndb-btree" }
+ndb-buffer = { path = "../../crates/ndb-buffer" }
+ndb-common = { path = "../../crates/ndb-common" }
+ndb-document = { path = "../../crates/ndb-document" }
+ndb-index = { path = "../../crates/ndb-index" }
+ndb-page = { path = "../../crates/ndb-page" }
+ndb-transaction = { path = "../../crates/ndb-transaction" }
+ndb-wal = { path = "../../crates/ndb-wal" }
+ndb-analyzer = { path = "../../crates/ndb-analyzer" }
+ndb-hnsw = { path = "../../crates/ndb-hnsw" }
+criterion = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+tempfile = { workspace = true }
+
+[[bench]]
+name = "storage"
+harness = false
+
+[[bench]]
+name = "engine"
+harness = false
+
+[[bench]]
+name = "search"
+harness = false
+
+[[bin]]
+name = "ndb-bench"
+path = "src/main.rs"
