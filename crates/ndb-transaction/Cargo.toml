@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+metrics.workspace = true
 ndb-common.workspace = true
 ndb-btree = { path = "../ndb-btree" }
 ndb-buffer = { path = "../ndb-buffer" }

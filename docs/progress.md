@@ -542,8 +542,35 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       on the 1s cadence, third full prunes chain one leaving
       retain=2. Follow-up: cross-version restore validation,
       archive compression.
-- [ ] P11-W3 operational metrics — §24 families through `metrics`
-      facade (storage/WAL/buffer, query, security, distributed)
+- [x] **P11-W3 operational metrics** (§24): all families now flow
+      through the `metrics` facade into the existing
+      `metrics-exporter-prometheus` scrape endpoint. Emission is at
+      the existing observation seams — no new instrumentation
+      plumbing: `ndb-wal` counts appends, payload bytes, segment
+      rotations (incl. v1→v2 encrypted upgrades), torn tails, and
+      first-record decrypt failures (`ndb_crypto_errors_total`,
+      `layer="wal"` — `ndb-storage` page decrypt failures share the
+      family with `layer="page"`); `ndb-transaction` reports
+      recovery duration + undone/redone page counts;
+      `ndb-index` counts checkpoints + duration histogram;
+      `ndb-aggregation` counts queries by kind (`find`/`aggregate`)
+      + latency histograms; `ndb-rest` adds a `request_metrics`
+      middleware (requests by method/path/status + latency
+      histograms), authn-failure counters in the bearer middleware,
+      and `ndb_authz_denials_total{action}` in `gate` — `ndb-grpc`
+      mirrors both counters in its interceptor + `gate`; `ndb-audit`
+      counts emitted records by outcome; `ndb-cluster` counts
+      completed shard moves. Gauges that count themselves are
+      polled by a new 15s `metrics_sampler` task in `ndb-server`:
+      `pool_stats()` → frames/resident/fetches/evictions, on-disk
+      bytes under `storage.path` + `wal/`, and — when clustered —
+      leader-known, in-flight transfers, node count, per-node
+      replication lag and heartbeat age (leader view only). All
+      families get `describe_*` HELP lines in `telemetry::init_metrics`.
+      e2e `tests/metrics.rs`: real server — exercise create/insert/
+      find, scrape `/metrics`, assert every family present with
+      real values. Follow-up: histogram bucket tuning, per-db
+      query labels, REST request-path cardinality guard.
 - [ ] P11-W4 online index builds — background backfill + progress
 - [ ] P11-W5 benchmarks (Criterion) + operational runbooks
 - [ ] P11-W6 large-dataset validation

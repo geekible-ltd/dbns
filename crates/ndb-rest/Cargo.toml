@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+metrics.workspace = true
 ndb-common = { path = "../ndb-common" }
 ndb-document = { path = "../ndb-document" }
 ndb-index = { path = "../ndb-index" }

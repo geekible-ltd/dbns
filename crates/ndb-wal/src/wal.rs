@@ -153,11 +153,14 @@ impl Wal {
                 // tail — it is undecodable (wrong key or tampered).
                 // Truncating it would silently destroy the log; refuse.
                 if version == FORMAT_ENCRYPTED && off == 0 && !region.is_empty() {
+                    metrics::counter!("ndb_crypto_errors_total", "layer" => "wal")
+                        .increment(1);
                     return Err(Error::Security(format!(
                         "wal segment {}: first record fails to decrypt — wrong key?",
                         path.display()
                     )));
                 }
+                metrics::counter!("ndb_wal_torn_tails_total").increment(1);
                 torn = Some((*seq, path.clone(), off as u64));
                 break; // ignore any later segments after a torn one
             }
@@ -207,17 +210,21 @@ impl Wal {
     pub fn append(&self, txn: TransactionId, record: WalRecord) -> ndb_common::Result<Lsn> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner()) /* poison-recover */;
         let lsn = inner.next_lsn;
+        metrics::counter!("ndb_wal_appends_total").increment(1);
         // Encrypted WAL: v1 tails are rotated before the first v2 frame.
         if let Some(c) = &self.cipher {
             let (version, _) = read_segment(&inner.tail.path)?;
             if version != FORMAT_ENCRYPTED {
                 inner.tail.sync()?;
+                metrics::counter!("ndb_wal_rotations_total").increment(1);
                 inner.tail = Segment::create_encrypted(&self.dir, inner.tail.seq + 1)?;
             }
             let bytes = record.encode_encrypted(Lsn::new(lsn), txn, c, inner.tail.seq)?;
+            metrics::counter!("ndb_wal_bytes_total").increment(bytes.len() as u64);
             inner.tail.append(&bytes)?;
         } else {
             let bytes = record.encode(Lsn::new(lsn), txn);
+            metrics::counter!("ndb_wal_bytes_total").increment(bytes.len() as u64);
             inner.tail.append(&bytes)?;
         }
         inner.next_lsn += 1;
@@ -230,6 +237,7 @@ impl Wal {
         // Rotate when the tail crosses the segment size.
         if inner.tail.len >= self.segment_size {
             inner.tail.sync()?;
+            metrics::counter!("ndb_wal_rotations_total").increment(1);
             inner.tail = match &self.cipher {
                 Some(_) => Segment::create_encrypted(&self.dir, inner.tail.seq + 1)?,
                 None => Segment::create(&self.dir, inner.tail.seq + 1)?,

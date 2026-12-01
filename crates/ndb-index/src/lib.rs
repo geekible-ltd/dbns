@@ -107,7 +107,14 @@ impl<P: PageIo> Engine<P> {
 
     /// Checkpoint — flushes dirty pages and retires WAL segments.
     pub fn checkpoint(&self) -> ndb_common::Result<()> {
-        self.txns.checkpoint()
+        let started = std::time::Instant::now();
+        let r = self.txns.checkpoint();
+        if r.is_ok() {
+            metrics::counter!("ndb_checkpoints_total").increment(1);
+            metrics::histogram!("ndb_checkpoint_seconds")
+                .record(started.elapsed().as_secs_f64());
+        }
+        r
     }
 
     // ── database manager (spec §2.1) ──────────────────────────────────

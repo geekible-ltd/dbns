@@ -391,6 +391,7 @@ impl QueryEngine {
         find_json: &str,
         limits: &FindLimits,
     ) -> ndb_common::Result<QueryResult> {
+        let started = std::time::Instant::now();
         let q = ndb_query_parser::parse_find(find_json)?;
         let mut coll = engine
             .collection(txn, &q.database, &q.collection)?
@@ -398,7 +399,11 @@ impl QueryEngine {
                 Error::InvalidInput(format!("collection '{}' not found", q.collection))
             })?;
         let plan = self.opt.optimize(&q, &Self::stats_for(&coll))?;
-        execute_find(&mut coll, txn, &plan, limits)
+        let r = execute_find(&mut coll, txn, &plan, limits);
+        metrics::counter!("ndb_queries_total", "kind" => "find").increment(1);
+        metrics::histogram!("ndb_query_seconds", "kind" => "find")
+            .record(started.elapsed().as_secs_f64());
+        r
     }
 
     /// Runs an aggregation pipeline (§12.9).
@@ -410,12 +415,17 @@ impl QueryEngine {
         pipeline_json: &str,
         limits: &AggLimits,
     ) -> ndb_common::Result<Vec<Document>> {
+        let started = std::time::Instant::now();
         let p = ndb_query_parser::parse_pipeline(pipeline_json)?;
         let mut coll = engine
             .collection(txn, &p.database, &p.collection)?
             .ok_or_else(|| {
                 Error::InvalidInput(format!("collection '{}' not found", p.collection))
             })?;
-        run_pipeline(&mut coll, txn, pool, &p, limits)
+        let r = run_pipeline(&mut coll, txn, pool, &p, limits);
+        metrics::counter!("ndb_queries_total", "kind" => "aggregate").increment(1);
+        metrics::histogram!("ndb_query_seconds", "kind" => "aggregate")
+            .record(started.elapsed().as_secs_f64());
+        r
     }
 }

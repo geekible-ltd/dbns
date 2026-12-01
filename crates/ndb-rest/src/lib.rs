@@ -14,7 +14,8 @@ use axum::Router;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
+use axum::extract::Request;
 use axum::routing::{get, post};
 use serde_json::{Value as J, json};
 
@@ -93,6 +94,11 @@ impl<P: PageIo + Send + Sync + 'static> AppState<P> {
                             Some(c) => format!("{db}/{c}"),
                             None => db.to_string(),
                         };
+                        metrics::counter!(
+                            "ndb_authz_denials_total",
+                            "action" => action.name()
+                        )
+                        .increment(1);
                         self.audit(
                             AuditKind::AccessDenied,
                             AuditOutcome::Denied,
@@ -258,7 +264,28 @@ where
             auth::auth_middleware::<P>,
         ))
         .with_state(state);
-    Router::new().nest("/api/v1", api)
+    // §24 request metrics — outermost layer so probes + admin + api
+    // all count; labels kept to method+status (no path cardinality).
+    Router::new()
+        .nest("/api/v1", api)
+        .layer(middleware::from_fn(request_metrics))
+}
+
+/// §24: `ndb_http_requests_total{method,status}` +
+/// `ndb_http_request_seconds` over every REST request.
+async fn request_metrics(req: Request, next: middleware::Next) -> Response {
+    let method = req.method().as_str().to_string();
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16().to_string();
+    metrics::counter!(
+        "ndb_http_requests_total",
+        "method" => method,
+        "status" => status,
+    )
+    .increment(1);
+    metrics::histogram!("ndb_http_request_seconds").record(started.elapsed().as_secs_f64());
+    resp
 }
 
 // ---- error mapping -------------------------------------------------------

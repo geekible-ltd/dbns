@@ -57,6 +57,8 @@ pub async fn auth_middleware<P: PageIo + Send + Sync + 'static>(
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
     else {
+        metrics::counter!("ndb_authn_failures_total", "reason" => "missing_credential")
+            .increment(1);
         st.audit(
             AuditKind::Authentication,
             AuditOutcome::Failure,
@@ -69,6 +71,8 @@ pub async fn auth_middleware<P: PageIo + Send + Sync + 'static>(
     let principal = match sec.authenticate_bearer(&st.engine, token) {
         Ok(Some(p)) => p,
         Ok(None) => {
+            metrics::counter!("ndb_authn_failures_total", "reason" => "bad_token")
+                .increment(1);
             st.audit(
                 AuditKind::Authentication,
                 AuditOutcome::Failure,

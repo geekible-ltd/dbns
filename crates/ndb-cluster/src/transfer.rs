@@ -314,7 +314,9 @@ impl<'a, P: PageIo + Send + Sync + 'static> ShardMover<'a, P> {
             to,
             phase: TransferPhase::LearnerJoining,
         };
-        self.drive(db, collection, rec).await
+        self.drive(db, collection, rec).await?;
+        metrics::counter!("ndb_cluster_shard_moves_total").increment(1);
+        Ok(())
     }
 
     /// Resumes a recorded-but-incomplete transfer (e.g. coordinator

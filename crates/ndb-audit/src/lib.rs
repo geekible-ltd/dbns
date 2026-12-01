@@ -331,6 +331,15 @@ impl Audit {
             g.file.sync_data()?;
             g.since_sync = 0;
         }
+        metrics::counter!(
+            "ndb_audit_events_total",
+            "outcome" => match outcome {
+                AuditOutcome::Success => "success",
+                AuditOutcome::Denied => "denied",
+                AuditOutcome::Failure => "failure",
+            }
+        )
+        .increment(1);
         Ok(rec.seq)
     }
 

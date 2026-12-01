@@ -1413,6 +1413,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 name = "ndb-aggregation"
 version = "0.1.0"
 dependencies = [
+ "metrics",
  "ndb-analyzer",
  "ndb-btree",
  "ndb-buffer",
@@ -1447,6 +1448,7 @@ dependencies = [
  "bincode",
  "crc32fast",
  "hmac",
+ "metrics",
  "ndb-common",
  "rand_core 0.6.4",
  "serde",
@@ -1523,6 +1525,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bincode",
+ "metrics",
  "ndb-aggregation",
  "ndb-buffer",
  "ndb-common",
@@ -1605,6 +1608,7 @@ name = "ndb-grpc"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "metrics",
  "ndb-aggregation",
  "ndb-analyzer",
  "ndb-audit",
@@ -1655,6 +1659,7 @@ dependencies = [
 name = "ndb-index"
 version = "0.1.0"
 dependencies = [
+ "metrics",
  "ndb-analyzer",
  "ndb-bm25",
  "ndb-btree",
@@ -1799,6 +1804,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "http",
+ "metrics",
  "ndb-aggregation",
  "ndb-analyzer",
  "ndb-audit",
@@ -1892,6 +1898,7 @@ dependencies = [
 name = "ndb-storage"
 version = "0.1.0"
 dependencies = [
+ "metrics",
  "ndb-common",
  "ndb-crypto",
  "ndb-page",
@@ -1920,6 +1927,7 @@ dependencies = [
 name = "ndb-transaction"
 version = "0.1.0"
 dependencies = [
+ "metrics",
  "ndb-btree",
  "ndb-buffer",
  "ndb-common",
@@ -1941,6 +1949,7 @@ name = "ndb-wal"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "metrics",
  "ndb-common",
  "ndb-crypto",
  "ndb-page",

@@ -606,6 +606,7 @@ pub fn recover_until<P: PageIo>(
     wal_cipher: Option<ndb_crypto::FileCipher>,
     lsn_limit: Option<Lsn>,
 ) -> ndb_common::Result<RecoveryReport> {
+    let started = std::time::Instant::now();
     let (wal, rec) = match wal_cipher {
         Some(c) => Wal::open_encrypted(wal_dir, segment_size, c)?,
         None => Wal::open(wal_dir, segment_size)?,
@@ -664,6 +665,11 @@ pub fn recover_until<P: PageIo>(
         wal.flush()?;
         report.segments_retired = wal.retire_before(head)?;
     }
+    metrics::histogram!("ndb_recovery_seconds").record(started.elapsed().as_secs_f64());
+    metrics::counter!("ndb_recovery_pages_total", "kind" => "undone")
+        .increment(report.pages_undone as u64);
+    metrics::counter!("ndb_recovery_pages_total", "kind" => "redone")
+        .increment(report.pages_redone as u64);
     Ok(report)
 }
 

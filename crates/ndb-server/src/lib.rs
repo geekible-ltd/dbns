@@ -279,6 +279,13 @@ pub async fn run_opts(config_path: &Path, opts: RunOpts) -> Result<()> {
         }
     });
 
+    // ---- gauge sampler (§24) ------------------------------------------------
+    tokio::spawn(metrics_sampler(
+        Arc::clone(&engine),
+        config.storage.path.clone(),
+        server_cluster.clone(),
+    ));
+
     // ---- scheduled backups (§18, Phase 11) --------------------------------
     if config.backup.enabled {
         // Sealed schedules resolve their KEK once here — a sealed
@@ -687,4 +694,66 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Periodic gauge sampler (§24) — polls sources that count themselves
+/// (buffer pool, on-disk files, raft metrics) and republishes them as
+/// Prometheus gauges/counters every 15s.
+async fn metrics_sampler(
+    engine: Arc<ndb_index::Engine<StorageFile>>,
+    storage_dir: PathBuf,
+    cluster: Option<Arc<ndb_cluster::ServerCluster<StorageFile>>>,
+) {
+    let wal_dir = storage_dir.join("wal");
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+    loop {
+        tick.tick().await;
+
+        let (frames, resident, fetches, evictions) = engine.pool().pool_stats();
+        metrics::gauge!("ndb_pool_frames").set(frames as f64);
+        metrics::gauge!("ndb_pool_resident_pages").set(resident as f64);
+        metrics::counter!("ndb_pool_fetches_total").absolute(fetches);
+        metrics::counter!("ndb_pool_evictions_total").absolute(evictions);
+
+        let dir_bytes = |d: &Path| -> u64 {
+            std::fs::read_dir(d)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| e.metadata().ok())
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                        .sum()
+                })
+                .unwrap_or(0)
+        };
+        metrics::gauge!("ndb_storage_bytes").set(dir_bytes(&storage_dir) as f64);
+        metrics::gauge!("ndb_wal_bytes").set(dir_bytes(&wal_dir) as f64);
+
+        if let Some(sc) = &cluster {
+            let c = sc.cluster();
+            metrics::gauge!("ndb_cluster_leader").set(c.leader().is_some() as u8 as f64);
+            metrics::gauge!("ndb_cluster_transfers").set(sc.transfers().len() as f64);
+            if let Ok(meta) = c.metadata() {
+                metrics::gauge!("ndb_cluster_nodes").set(meta.nodes.len() as f64);
+            }
+            // Leader's view: heartbeat age + replication lag vs the
+            // leader's own log index. Empty maps on followers — the
+            // gauges just retain their last leader-term values.
+            let leader_idx = c
+                .replication()
+                .get(&sc.node_id())
+                .copied()
+                .unwrap_or(0);
+            for (node, lag_idx) in c.replication() {
+                metrics::gauge!("ndb_cluster_replication_lag", "node" => node.to_string())
+                    .set(leader_idx.saturating_sub(lag_idx) as f64);
+            }
+            for (node, age) in c.health() {
+                if let Some(age) = age {
+                    metrics::gauge!("ndb_cluster_heartbeat_seconds", "node" => node.to_string())
+                        .set(age.as_secs_f64());
+                }
+            }
+        }
+    }
 }

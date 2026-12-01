@@ -58,6 +58,8 @@ impl<P: PageIo + Send + Sync + 'static> Interceptor for Authz<P> {
             Some(t) => match sec.authenticate_bearer(&self.0.engine, &t) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
+                    metrics::counter!("ndb_authn_failures_total", "reason" => "bad_token")
+                        .increment(1);
                     self.audit_fail("bearer:unknown-token");
                     return Err(Status::unauthenticated("invalid token"));
                 }
@@ -66,6 +68,8 @@ impl<P: PageIo + Send + Sync + 'static> Interceptor for Authz<P> {
             None => match self.principal_from_client_cert(&req) {
                 Some(p) => p,
                 None => {
+                    metrics::counter!("ndb_authn_failures_total", "reason" => "no_credential")
+                        .increment(1);
                     self.audit_fail("no credential / unusable client cert");
                     return Err(Status::unauthenticated("no credential"));
                 }
@@ -142,6 +146,11 @@ impl<P: PageIo + Send + Sync + 'static> ServerState<P> {
                     .map_err(|e| Status::internal(format!("auth txn: {e}")))?;
                 dir.authorize(&txn, principal, action, db, coll)
                     .map_err(|e| {
+                        metrics::counter!(
+                            "ndb_authz_denials_total",
+                            "action" => action.name()
+                        )
+                        .increment(1);
                         self.audit(
                             AuditKind::AccessDenied,
                             AuditOutcome::Denied,

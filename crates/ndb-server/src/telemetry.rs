@@ -38,9 +38,123 @@ pub fn init_metrics(config: &Config) -> Result<()> {
         .install()
         .map_err(|e| Error::Internal(format!("failed to start metrics exporter: {e}")))?;
 
+    // §24 metric descriptions — HELP lines for the families each crate
+    // emits through the `metrics` facade.
     metrics::describe_counter!(
         "ndb_server_starts_total",
         "Number of times the server process has started"
+    );
+    metrics::describe_counter!(
+        "ndb_wal_appends_total",
+        "WAL records appended"
+    );
+    metrics::describe_counter!(
+        "ndb_wal_bytes_total",
+        "WAL payload bytes appended"
+    );
+    metrics::describe_counter!(
+        "ndb_wal_rotations_total",
+        "WAL segment rotations"
+    );
+    metrics::describe_counter!(
+        "ndb_wal_torn_tails_total",
+        "WAL torn-tail truncations at open"
+    );
+    metrics::describe_counter!(
+        "ndb_crypto_errors_total",
+        "Decryption/authentication failures by layer"
+    );
+    metrics::describe_counter!(
+        "ndb_checkpoints_total",
+        "Completed engine checkpoints"
+    );
+    metrics::describe_histogram!(
+        "ndb_checkpoint_seconds",
+        "Checkpoint duration"
+    );
+    metrics::describe_histogram!(
+        "ndb_recovery_seconds",
+        "Crash-recovery duration"
+    );
+    metrics::describe_counter!(
+        "ndb_recovery_pages_total",
+        "Pages undone/redone during recovery"
+    );
+    metrics::describe_counter!(
+        "ndb_queries_total",
+        "Queries executed by kind"
+    );
+    metrics::describe_histogram!(
+        "ndb_query_seconds",
+        "Query latency by kind"
+    );
+    metrics::describe_counter!(
+        "ndb_http_requests_total",
+        "REST requests by method/path/status"
+    );
+    metrics::describe_histogram!(
+        "ndb_http_request_seconds",
+        "REST request latency by method/path"
+    );
+    metrics::describe_counter!(
+        "ndb_authn_failures_total",
+        "Authentication failures by reason"
+    );
+    metrics::describe_counter!(
+        "ndb_authz_denials_total",
+        "RBAC authorization denials by action"
+    );
+    metrics::describe_counter!(
+        "ndb_audit_events_total",
+        "Audit records emitted by outcome"
+    );
+    metrics::describe_counter!(
+        "ndb_cluster_shard_moves_total",
+        "Completed vshard transfers"
+    );
+    metrics::describe_gauge!(
+        "ndb_pool_frames",
+        "Buffer-pool frame count"
+    );
+    metrics::describe_gauge!(
+        "ndb_pool_resident_pages",
+        "Buffer-pool resident pages"
+    );
+    metrics::describe_counter!(
+        "ndb_pool_fetches_total",
+        "Buffer-pool page fetches"
+    );
+    metrics::describe_counter!(
+        "ndb_pool_evictions_total",
+        "Buffer-pool page evictions"
+    );
+    metrics::describe_gauge!(
+        "ndb_storage_bytes",
+        "On-disk bytes under storage.path"
+    );
+    metrics::describe_gauge!(
+        "ndb_wal_bytes",
+        "On-disk bytes under wal/"
+    );
+    metrics::describe_gauge!(
+        "ndb_cluster_leader",
+        "1 when this node's meta group has a known leader"
+    );
+    metrics::describe_gauge!(
+        "ndb_cluster_transfers",
+        "In-flight vshard transfer records"
+    );
+    metrics::describe_gauge!(
+        "ndb_cluster_nodes",
+        "Nodes recorded in cluster metadata"
+    );
+    metrics::describe_gauge!(
+        "ndb_cluster_replication_lag",
+        "Log-index lag behind the leader per node (leader view)"
+    );
+    metrics::describe_gauge!(
+        "ndb_cluster_heartbeat_seconds",
+        "Seconds since last heartbeat ack per node (leader view)"
     );
     metrics::counter!("ndb_server_starts_total").increment(1);
     Ok(())

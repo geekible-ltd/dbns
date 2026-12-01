@@ -130,6 +130,8 @@ impl FileCrypto {
                     &page,
                 )
                 .map_err(|e| {
+                    metrics::counter!("ndb_crypto_errors_total", "layer" => "page")
+                        .increment(1);
                     Error::Corruption(format!("page {id}: {e}"))
                 })?;
             let copy_start = if id == first { (offset % ps) as usize } else { 0 };
