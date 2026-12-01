@@ -69,6 +69,17 @@ pub struct VectorIndexDef {
     pub root: PageId,
 }
 
+/// An index registered in the catalog whose backfill is still running
+/// (§8.1 online index builds). Building indexes are maintained on every
+/// document write but invisible to the query planner until the backfill
+/// drains the `building` mark.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildingIndex {
+    /// 0 = secondary, 1 = text, 2 = vector.
+    pub kind: u8,
+    pub name: String,
+}
+
 /// Everything needed to open a collection — persisted as one catalog value.
 #[derive(Debug, Clone)]
 pub struct CollectionMeta {
@@ -85,6 +96,16 @@ pub struct CollectionMeta {
     pub text_indexes: Vec<TextIndexDef>,
     /// Vector (HNSW) indexes (spec §10).
     pub vector_indexes: Vec<VectorIndexDef>,
+    /// Indexes registered but still backfilling (§8.1 online builds) —
+    /// planner-invisible until empty.
+    pub building: Vec<BuildingIndex>,
+}
+
+impl CollectionMeta {
+    /// True while `name` is registered but still backfilling.
+    pub fn is_building(&self, name: &str) -> bool {
+        self.building.iter().any(|b| b.name == name)
+    }
 }
 
 impl CollectionMeta {
@@ -165,6 +186,13 @@ impl CollectionMeta {
             put_u16(&mut out, v.ef_construction);
             put_u16(&mut out, v.ef_search);
             put_u64(&mut out, v.root.get());
+        }
+        // building indexes (appended — older decoders stop earlier)
+        put_u16(&mut out, self.building.len() as u16);
+        for b in &self.building {
+            out.push(b.kind);
+            put_u16(&mut out, b.name.len() as u16);
+            out.extend_from_slice(b.name.as_bytes());
         }
         out
     }
@@ -298,6 +326,21 @@ impl CollectionMeta {
                 });
             }
         }
+        // Building marks are a third trailing extension.
+        let mut building = Vec::new();
+        if r.pos < buf.len() {
+            let n = r.u16()? as usize;
+            for _ in 0..n {
+                let kind = r.u8()?;
+                if kind > 2 {
+                    return Err(Error::Corruption("meta: bad building kind".into()));
+                }
+                let nlen = r.u16()? as usize;
+                let name = String::from_utf8(r.bytes(nlen)?.to_vec())
+                    .map_err(|_| Error::Corruption("meta: bad utf8 building name".into()))?;
+                building.push(BuildingIndex { kind, name });
+            }
+        }
         r.expect_end()?;
         Ok(CollectionMeta {
             id,
@@ -310,6 +353,7 @@ impl CollectionMeta {
             indexes,
             text_indexes,
             vector_indexes,
+            building,
         })
     }
 }

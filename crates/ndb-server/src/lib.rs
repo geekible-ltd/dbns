@@ -286,6 +286,12 @@ pub async fn run_opts(config_path: &Path, opts: RunOpts) -> Result<()> {
         server_cluster.clone(),
     ));
 
+    // ---- online index builds (§8.1) ----------------------------------------
+    // Polls for collections with `building` marks and drives the chunked
+    // backfill on a blocking thread — covers creates via REST/gRPC and
+    // resumes builds persisted across a restart.
+    tokio::spawn(index_build_driver(Arc::clone(&engine)));
+
     // ---- scheduled backups (§18, Phase 11) --------------------------------
     if config.backup.enabled {
         // Sealed schedules resolve their KEK once here — a sealed
@@ -696,6 +702,31 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Online index-build driver (§8.1): polls the catalog for `building`
+/// marks every 2s and drives their chunked backfills on a blocking
+/// thread. Each chunk commits its own short write txn so live traffic
+/// interleaves — restart-resume is free because marks persist.
+async fn index_build_driver(engine: Arc<ndb_index::Engine<StorageFile>>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    loop {
+        tick.tick().await;
+        match engine.pending_builds() {
+            Ok(p) if p.is_empty() => continue,
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, "index build scan failed");
+                continue;
+            }
+        }
+        let e = Arc::clone(&engine);
+        match tokio::task::spawn_blocking(move || e.drive_index_builds(256)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "index build drive failed"),
+            Err(e) => warn!(error = %e, "index build task panicked"),
+        }
+    }
+}
+
 /// Periodic gauge sampler (§24) — polls sources that count themselves
 /// (buffer pool, on-disk files, raft metrics) and republishes them as
 /// Prometheus gauges/counters every 15s.
@@ -728,6 +759,8 @@ async fn metrics_sampler(
         };
         metrics::gauge!("ndb_storage_bytes").set(dir_bytes(&storage_dir) as f64);
         metrics::gauge!("ndb_wal_bytes").set(dir_bytes(&wal_dir) as f64);
+        let pending = engine.pending_builds().map(|p| p.len()).unwrap_or(0);
+        metrics::gauge!("ndb_index_builds_pending").set(pending as f64);
 
         if let Some(sc) = &cluster {
             let c = sc.cluster();

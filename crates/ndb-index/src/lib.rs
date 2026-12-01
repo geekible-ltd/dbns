@@ -43,6 +43,26 @@ pub struct Engine<P: PageIo> {
     /// per-request `Collection` handles so the in-memory cursor (and the
     /// amortized watermark block) isn't reset on every `collection()` call.
     id_allocs: std::sync::Mutex<std::collections::HashMap<Vec<u8>, Arc<collection::IdAlloc>>>,
+    /// Online index-build progress keyed by `(db, coll, name)` — the
+    /// driver's chunk cursor plus the last failure for `index_status`.
+    builds: std::sync::Mutex<
+        std::collections::BTreeMap<(String, String, String), IndexBuildProgress>,
+    >,
+}
+
+/// Progress of one online index build (§8.1) — in-memory only: on
+/// restart a persisted `building` mark resumes the backfill from the
+/// beginning (chunk inserts are idempotent).
+#[derive(Debug, Clone, Default)]
+pub struct IndexBuildProgress {
+    /// Docs scanned by the backfill so far.
+    pub docs_done: u64,
+    /// Doc-id cursor — the next chunk resumes strictly above this.
+    pub last_id: u64,
+    /// Chunks attempted (a reset cursor replays cheaply).
+    pub attempts: u32,
+    /// Last chunk error — `index_status` reports `failed` while set.
+    pub last_error: Option<String>,
 }
 
 impl<P: PageIo> Engine<P> {
@@ -58,6 +78,7 @@ impl<P: PageIo> Engine<P> {
             pool,
             next_collection_id: AtomicU64::new(1),
             id_allocs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            builds: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
@@ -86,6 +107,7 @@ impl<P: PageIo> Engine<P> {
             pool,
             next_collection_id: AtomicU64::new(max_id + 1),
             id_allocs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            builds: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
@@ -201,6 +223,7 @@ impl<P: PageIo> Engine<P> {
             indexes: Vec::new(),
             text_indexes: Vec::new(),
             vector_indexes: Vec::new(),
+            building: Vec::new(),
         };
         txn.insert(&key, &meta.encode())?;
         Ok(id)
@@ -275,6 +298,139 @@ impl<P: PageIo> Engine<P> {
     ) -> ndb_common::Result<()> {
         let meta = coll.meta();
         txn.insert(&coll_key(&meta.database, &meta.name), &meta.encode())
+    }
+
+    // ── online index builds (§8.1) ─────────────────────────────────────
+
+    /// Collections with unfinished index backfills — `(db, coll)` pairs
+    /// in catalog order. Cheap scan of collection metas at a snapshot.
+    pub fn pending_builds(&self) -> ndb_common::Result<Vec<(String, String)>> {
+        let txn = self.txns.begin()?;
+        let mut out = Vec::new();
+        for db in self.list_databases(&txn)? {
+            for coll in self.list_collections(&txn, &db)? {
+                if let Some(c) = self.collection(&txn, &db, &coll)?
+                    && !c.meta().building.is_empty()
+                {
+                    out.push((db.clone(), coll));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Progress snapshot for `index_status` — `last_error` set means the
+    /// last chunk attempt failed (`failed` status).
+    pub fn build_progress(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+    ) -> Option<IndexBuildProgress> {
+        self.builds
+            .lock()
+            .unwrap()
+            .get(&(db.to_string(), coll.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    /// Drive every pending index build to completion (or abandonment).
+    /// Each chunk commits its own write transaction — user writes
+    /// interleave between chunks, which is what makes the build online.
+    /// Runs synchronously; callers wanting async put it on a blocking
+    /// thread. Safe to call repeatedly — crashes retry from the cursor.
+    pub fn drive_index_builds(&self, chunk_docs: usize) -> ndb_common::Result<()> {
+        loop {
+            let pending = self.pending_builds()?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for (db, coll) in pending {
+                self.drive_collection_builds(&db, &coll, chunk_docs)?;
+            }
+        }
+    }
+
+    /// Drives all building indexes in one collection. Unique-violation
+    /// errors abandon the def (a partial unique index can never become
+    /// honest); transient errors retry on the next call.
+    fn drive_collection_builds(
+        &self,
+        db: &str,
+        coll: &str,
+        chunk_docs: usize,
+    ) -> ndb_common::Result<()> {
+        loop {
+            let mut txn = self.txns.begin_write()?;
+            let Some(mut c) = self.collection(&txn, db, coll)? else {
+                return Ok(()); // collection dropped mid-build
+            };
+            let Some(building) = c.meta().building.first().cloned() else {
+                return Ok(()); // all drained (or dropped) — done
+            };
+            let name = building.name.clone();
+            let key = (db.to_string(), coll.to_string(), name.clone());
+            let last_id = self
+                .builds
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|p| p.last_id)
+                .unwrap_or(0);
+            match c.backfill_index_chunk(&mut txn, &name, last_id, chunk_docs) {
+                Ok(out) => {
+                    txn.commit()?;
+                    metrics::counter!("ndb_index_build_docs_total").increment(out.scanned);
+                    {
+                        let mut g = self.builds.lock().unwrap();
+                        let p = g.entry(key.clone()).or_default();
+                        p.docs_done += out.scanned;
+                        p.last_id = out.last_id;
+                        p.last_error = None;
+                        // Entry stays after `done` — `index_status` keeps
+                        // reporting the final scanned count for the
+                        // now-ready index.
+                    }
+                    if out.done {
+                        metrics::counter!("ndb_index_builds_total", "result" => "ready")
+                            .increment(1);
+                        // Loop re-reads meta for the next building index.
+                    }
+                }
+                Err(e) => {
+                    // Txn drops uncommitted. Unique violations are
+                    // permanent — abandon the def so it can never report
+                    // ready half-built.
+                    let msg = e.to_string();
+                    let fatal = msg.contains("unique index");
+                    if fatal && let Some(mut c) = self.collection(&txn, db, coll)? {
+                        c.abandon_index_build(&mut txn, &name)?;
+                        txn.commit()?;
+                    }
+                    {
+                        let mut g = self.builds.lock().unwrap();
+                        let p = g.entry(key).or_default();
+                        p.attempts += 1;
+                        p.last_error = Some(if fatal {
+                            format!("abandoned: {msg}")
+                        } else {
+                            msg
+                        });
+                        if !fatal && p.attempts >= 5 {
+                            // Leave the mark so a restart retries —
+                            // surface the failure via status meanwhile.
+                            return Err(e);
+                        }
+                    }
+                    if fatal {
+                        metrics::counter!("ndb_index_builds_total", "result" => "abandoned")
+                            .increment(1);
+                    } else {
+                        return Ok(()); // transient — driver retries next pass
+                    }
+                }
+            }
+        }
     }
 }
 

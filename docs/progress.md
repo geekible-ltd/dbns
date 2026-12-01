@@ -571,7 +571,45 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       find, scrape `/metrics`, assert every family present with
       real values. Follow-up: histogram bucket tuning, per-db
       query labels, REST request-path cardinality guard.
-- [ ] P11-W4 online index builds — background backfill + progress
+- [x] **P11-W4 online index builds** (§8.1): index creation is no
+      longer a single blocking write txn. `CollectionMeta` gains a
+      trailing `building` section — registered defs whose backfill
+      hasn't finished; codec stays append-tolerant (older metas
+      decode with an empty mark). `create_*` splits into
+      `register_*` (def + building mark + save — fast) +
+      `backfill_until_done`; REST and gRPC call the register path
+      and return 202 `{"status":"building"}` — the synchronous
+      `create_*` remains for internal/tests. A new
+      `Transaction::scan_in_from` gives the bounded versioned scan
+      the chunk cursor needs. `Collection::backfill_index_chunk`
+      scans ≤256 pk entries per write txn (doc-id cursor, `seek`)
+      applying entries per kind — secondary: `get_in` presence =
+      already maintained (unique → owner mismatch aborts as a
+      violation); text: `doc_stats` presence skips (postings aren't
+      idempotent — doc_count/field_totals would double); vector:
+      `hnsw.update` is delete+insert. Writes during the build hit
+      every def uniformly (serialized writers make this airtight —
+      no missed docs, no double-applies), and the planner plus
+      by-name reads (`index_pair`/`text_pair`/`vector_pair` guards
+      + `stats_for` filter) keep partial indexes invisible.
+      `Engine` gains a `builds` registry (`IndexBuildProgress`:
+      docs_done/last_id/attempts/last_error), `pending_builds`
+      catalog scan, and `drive_index_builds(chunk)` driving every
+      mark — unique violations `abandon_index_build` (drop def +
+      clear mark, a partial unique index can never be honest),
+      transient errors retry on the next pass. `ndb-server` spawns
+      `index_build_driver` (2s poll → `spawn_blocking` drive —
+      restart-resume is free since marks persist); drop-during-
+      build cancels cleanly, rebuild-while-building rejected.
+      `index_status` reports `building|ready|failed` + docs_done +
+      error; `list_indexes` adds per-index status. Metrics:
+      `ndb_index_build_docs_total`, `ndb_index_builds_total{result}`,
+      gauge `ndb_index_builds_pending`. Tests: 5 crate tests
+      (chunked build, mid-build writes maintained not doubled,
+      unique-violation abandon, text+vector via driver, drop-cancel)
+      + e2e `tests/online_index.rs` — real server: 202 building →
+      status→ready → index answers point lookup. Follow-up: per-
+      build parallel chunks, pause/resume controls.
 - [ ] P11-W5 benchmarks (Criterion) + operational runbooks
 - [ ] P11-W6 large-dataset validation
 

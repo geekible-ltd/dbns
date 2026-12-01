@@ -156,6 +156,18 @@ pub fn init_metrics(config: &Config) -> Result<()> {
         "ndb_cluster_heartbeat_seconds",
         "Seconds since last heartbeat ack per node (leader view)"
     );
+    metrics::describe_counter!(
+        "ndb_index_build_docs_total",
+        "Docs scanned by online index backfills"
+    );
+    metrics::describe_counter!(
+        "ndb_index_builds_total",
+        "Completed index builds by result"
+    );
+    metrics::describe_gauge!(
+        "ndb_index_builds_pending",
+        "Indexes currently registered as building"
+    );
     metrics::counter!("ndb_server_starts_total").increment(1);
     Ok(())
 }

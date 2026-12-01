@@ -1017,7 +1017,7 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
                     })
                     .collect();
                 if fields.is_empty() && !req.field.is_empty() {
-                    c.create_text_index(
+                    c.register_text_index(
                         &mut txn,
                         &req.name,
                         &[(
@@ -1028,7 +1028,7 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
                     )
                     .map_err(to_status)?;
                 } else {
-                    c.create_text_index(&mut txn, &req.name, &fields)
+                    c.register_text_index(&mut txn, &req.name, &fields)
                         .map_err(to_status)?;
                 }
             }
@@ -1045,11 +1045,11 @@ impl<P: PageIo + Send + Sync + 'static> IndexService for IndexSvc<P> {
                     ef_construction: req.ef_construction.max(10) as usize,
                     ef_search: req.ef_search.max(4) as usize,
                 };
-                c.create_vector_index(&mut txn, &req.name, &req.field, cfg)
+                c.register_vector_index(&mut txn, &req.name, &req.field, cfg)
                     .map_err(to_status)?;
             }
             _ => {
-                c.create_index(&mut txn, &req.name, &req.fields, req.unique, req.sparse)
+                c.register_index(&mut txn, &req.name, &req.fields, req.unique, req.sparse)
                     .map_err(to_status)?;
             }
         }

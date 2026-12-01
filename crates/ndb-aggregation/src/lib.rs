@@ -335,10 +335,13 @@ impl QueryEngine {
     fn stats_for<P: PageIo>(coll: &Collection<P>) -> PlanStats {
         PlanStats {
             doc_count: coll.scan_count_hint(),
+            // Still-backfilling indexes stay planner-invisible (§8.1
+            // online builds) — a partial index would silently miss rows.
             indexes: coll
                 .meta()
                 .indexes
                 .iter()
+                .filter(|d| !coll.meta().is_building(&d.name))
                 .map(|d| ndb_query_planner::IndexView {
                     name: d.name.clone(),
                     fields: d.fields.clone(),
@@ -349,6 +352,7 @@ impl QueryEngine {
                 .meta()
                 .text_indexes
                 .iter()
+                .filter(|d| !coll.meta().is_building(&d.name))
                 .map(|d| ndb_query_planner::TextIndexView {
                     name: d.name.clone(),
                     fields: d.fields.iter().map(|f| f.field.clone()).collect(),
@@ -358,6 +362,7 @@ impl QueryEngine {
                 .meta()
                 .vector_indexes
                 .iter()
+                .filter(|d| !coll.meta().is_building(&d.name))
                 .map(|d| ndb_query_planner::VectorIndexView {
                     name: d.name.clone(),
                     field: d.field.clone(),

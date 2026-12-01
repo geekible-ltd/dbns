@@ -10,7 +10,9 @@
 
 use crate::docstore::DocStore;
 use crate::index;
-use crate::meta::{CollectionMeta, IndexDef, TextFieldDef, TextIndexDef, VectorIndexDef};
+use crate::meta::{
+    BuildingIndex, CollectionMeta, IndexDef, TextFieldDef, TextIndexDef, VectorIndexDef,
+};
 use ndb_analyzer::{Analyzer, AnalyzerConfig};
 use ndb_bm25::{Bm25, WeightedScorer};
 use ndb_btree::BTree;
@@ -26,6 +28,18 @@ use ndb_page::manager::PageIo;
 use ndb_transaction::Transaction;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Result of one [`Collection::backfill_index_chunk`] call — the cursor
+/// the next chunk resumes from.
+#[derive(Debug, Clone)]
+pub struct BackfillOutcome {
+    /// Primary entries examined this chunk.
+    pub scanned: u64,
+    /// Resume cursor — next chunk seeks strictly above this doc id.
+    pub last_id: u64,
+    /// True when the pk tail was reached (building mark cleared).
+    pub done: bool,
+}
 
 /// An open collection — resolves its catalog metadata into live B+Tree
 /// handles. Cheap: metadata is small and reads happen through the pool.
@@ -317,6 +331,23 @@ impl<P: PageIo> Collection<P> {
         unique: bool,
         sparse: bool,
     ) -> ndb_common::Result<()> {
+        self.register_index(txn, name, fields, unique, sparse)?;
+        self.backfill_until_done(txn, name)
+    }
+
+    /// Registers a secondary index and marks it **building** — no
+    /// backfill runs here. The def takes effect immediately (document
+    /// writes maintain it) while the planner keeps it invisible until
+    /// [`backfill_index_chunk`](Self::backfill_index_chunk) drains the
+    /// mark — the online-build entry point (§8.1).
+    pub fn register_index(
+        &mut self,
+        txn: &mut Transaction<'_, P>,
+        name: &str,
+        fields: &[String],
+        unique: bool,
+        sparse: bool,
+    ) -> ndb_common::Result<()> {
         if fields.is_empty() {
             return Err(Error::InvalidInput("index needs at least one field".into()));
         }
@@ -325,32 +356,154 @@ impl<P: PageIo> Collection<P> {
                 "index '{name}' already exists"
             )));
         }
-        // Indexed fields need not exist in the dictionary yet — documents
-        // carrying them may arrive later (missing fields index as the null
-        // slot, or are skipped by sparse indexes).
         let tree = Arc::new(BTree::create(Arc::clone(self.docstore.pool()))?);
-        let def = IndexDef {
+        self.meta.indexes.push(IndexDef {
             name: name.to_string(),
             fields: fields.to_vec(),
             unique,
             sparse,
             root: tree.root_id(),
-        };
-        // Backfill from existing documents.
-        for (_id, doc) in self.scan(txn)? {
-            if let Some((k, v)) = index::entry(&def, &doc.fields, doc.id.get())? {
-                if def.unique && txn.get_in(&tree, &k)?.is_some() {
-                    return Err(Error::InvalidInput(format!(
-                        "unique index '{name}' violation on existing documents"
-                    )));
-                }
-                txn.insert_in(&tree, &k, &v)?;
-            }
-        }
-        self.meta.indexes.push(def);
+        });
         self.index_trees.push(tree);
+        self.meta.building.push(BuildingIndex {
+            kind: 0,
+            name: name.to_string(),
+        });
         self.dirty = true;
         self.auto_save(txn)
+    }
+
+    /// One chunk of an online backfill: scans up to `max_docs` primary
+    /// entries with `id > after_doc_id` and applies `name`'s index entry
+    /// for each. Returns the new cursor (`last_id`) and `done` when the
+    /// pk tail is reached — the final chunk clears the building mark and
+    /// saves meta inside this txn.
+    ///
+    /// Docs written *during* the build are already maintained by their
+    /// own write txn; the skip-checks (`get_in`/`doc_stats`/`hnsw.update`)
+    /// keep a second application idempotent.
+    pub fn backfill_index_chunk(
+        &mut self,
+        txn: &mut Transaction<'_, P>,
+        name: &str,
+        after_doc_id: u64,
+        max_docs: usize,
+    ) -> ndb_common::Result<BackfillOutcome> {
+        if !self.meta.is_building(name) {
+            // Finished or dropped since the driver last looked.
+            return Ok(BackfillOutcome {
+                scanned: 0,
+                last_id: after_doc_id,
+                done: true,
+            });
+        }
+        let start = after_doc_id.saturating_add(1).to_be_bytes();
+        let rows = txn.scan_in_from(&self.pk, &start, max_docs)?;
+        let n = rows.len();
+        let mut last_id = after_doc_id;
+        for (pk_key, entry) in &rows {
+            let bytes = self.docstore.read(entry)?;
+            let doc = codec::decode(&bytes, &self.meta.dict)?;
+            last_id = u64::from_be_bytes(
+                pk_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Corruption("pk key not u64".into()))?,
+            );
+            if let Some(pos) = self.meta.indexes.iter().position(|d| d.name == name) {
+                let def = self.meta.indexes[pos].clone();
+                let tree = Arc::clone(&self.index_trees[pos]);
+                if let Some((k, v)) = index::entry(&def, &doc.fields, doc.id.get())? {
+                    match txn.get_in(&tree, &k)? {
+                        Some(existing) if def.unique => {
+                            let owner = u64::from_le_bytes(
+                                existing.try_into().map_err(|_| {
+                                    Error::Corruption("index: bad owner".into())
+                                })?,
+                            );
+                            if owner != doc.id.get() {
+                                return Err(Error::InvalidInput(format!(
+                                    "unique index '{name}' violation on existing documents"
+                                )));
+                            }
+                            // same doc already indexed — skip
+                        }
+                        Some(_) => {} // non-unique key carries doc-id — present = done
+                        None => txn.insert_in(&tree, &k, &v)?,
+                    }
+                }
+            } else if let Some(pos) =
+                self.meta.text_indexes.iter().position(|d| d.name == name)
+            {
+                let tree = Arc::clone(&self.text_trees[pos]);
+                if InvertedIndex::doc_stats(txn, &tree, doc.id.get())?.is_none() {
+                    self.index_one_text(txn, &tree, pos, &doc)?;
+                }
+            } else if let Some(pos) =
+                self.meta.vector_indexes.iter().position(|d| d.name == name)
+            {
+                let def = self.meta.vector_indexes[pos].clone();
+                let tree = Arc::clone(&self.vector_trees[pos]);
+                if let Some(v) = vector_field_value(&doc, &def.field)
+                    && v.len() == def.dims as usize
+                {
+                    let hnsw = HnswIndex::<P>::open(tree);
+                    hnsw.update(txn, doc.id.get(), v)?;
+                }
+            }
+        }
+        let done = n < max_docs;
+        if done {
+            self.meta.building.retain(|b| b.name != name);
+            self.dirty = true;
+            self.auto_save(txn)?;
+        }
+        Ok(BackfillOutcome {
+            scanned: n as u64,
+            last_id,
+            done,
+        })
+    }
+
+    /// Abandons a failed online build — drops the def and clears the
+    /// mark inside this txn. The index never became visible to the
+    /// planner, so dropping it loses only the partial build.
+    pub fn abandon_index_build(
+        &mut self,
+        txn: &mut Transaction<'_, P>,
+        name: &str,
+    ) -> ndb_common::Result<()> {
+        if let Some(pos) = self.meta.indexes.iter().position(|d| d.name == name) {
+            self.meta.indexes.remove(pos);
+            self.index_trees.remove(pos);
+        } else if let Some(pos) = self.meta.text_indexes.iter().position(|d| d.name == name) {
+            self.meta.text_indexes.remove(pos);
+            self.text_trees.remove(pos);
+        } else if let Some(pos) = self.meta.vector_indexes.iter().position(|d| d.name == name) {
+            self.meta.vector_indexes.remove(pos);
+            self.vector_trees.remove(pos);
+        } else {
+            return Err(Error::InvalidInput(format!("index '{name}' not found")));
+        }
+        self.meta.building.retain(|b| b.name != name);
+        self.dirty = true;
+        self.auto_save(txn)
+    }
+
+    /// Synchronous backfill for `create_*` — loops the chunk logic inside
+    /// the caller's txn so a small collection still gets a one-shot
+    /// build; the building mark is set and cleared within the same txn.
+    fn backfill_until_done(
+        &mut self,
+        txn: &mut Transaction<'_, P>,
+        name: &str,
+    ) -> ndb_common::Result<()> {
+        loop {
+            let out = self.backfill_index_chunk(txn, name, 0, usize::MAX)?;
+            if out.done {
+                return Ok(());
+            }
+        }
     }
 
     /// Drops a secondary index (its pages are orphaned — freeing arrives
@@ -368,6 +521,7 @@ impl<P: PageIo> Collection<P> {
             .ok_or_else(|| Error::InvalidInput(format!("index '{name}' not found")))?;
         self.meta.indexes.remove(pos);
         self.index_trees.remove(pos);
+        self.meta.building.retain(|b| b.name != name);
         self.dirty = true;
         self.auto_save(txn)
     }
@@ -482,6 +636,11 @@ impl<P: PageIo> Collection<P> {
             .iter()
             .position(|d| d.name == name)
             .ok_or_else(|| Error::InvalidInput(format!("index '{name}' not found")))?;
+        if self.meta.is_building(name) {
+            return Err(Error::InvalidInput(format!(
+                "index '{name}' is still building"
+            )));
+        }
         let def = self.meta.indexes[pos].clone();
         let tree = Arc::new(BTree::create(Arc::clone(self.docstore.pool()))?);
         for (_id, doc) in self.scan(txn)? {
@@ -496,6 +655,11 @@ impl<P: PageIo> Collection<P> {
     }
 
     fn index_pair(&self, name: &str) -> ndb_common::Result<(&IndexDef, &Arc<BTree<P>>)> {
+        if self.meta.is_building(name) {
+            return Err(Error::InvalidInput(format!(
+                "index '{name}' is still building"
+            )));
+        }
         let pos = self
             .meta
             .indexes
@@ -571,6 +735,18 @@ impl<P: PageIo> Collection<P> {
         name: &str,
         fields: &[(String, f64, AnalyzerConfig)],
     ) -> ndb_common::Result<()> {
+        self.register_text_index(txn, name, fields)?;
+        self.backfill_until_done(txn, name)
+    }
+
+    /// Registers a text index and marks it building — online-build entry
+    /// point (see [`register_index`](Self::register_index)).
+    pub fn register_text_index(
+        &mut self,
+        txn: &mut Transaction<'_, P>,
+        name: &str,
+        fields: &[(String, f64, AnalyzerConfig)],
+    ) -> ndb_common::Result<()> {
         if fields.is_empty() {
             return Err(Error::InvalidInput(
                 "text index needs at least one field".into(),
@@ -599,12 +775,11 @@ impl<P: PageIo> Collection<P> {
         };
         self.meta.text_indexes.push(def);
         self.text_trees.push(Arc::clone(&tree));
+        self.meta.building.push(BuildingIndex {
+            kind: 1,
+            name: name.to_string(),
+        });
         self.dirty = true;
-        // Backfill through the normal maintenance path.
-        let docs: Vec<Document> = self.scan(txn)?.into_iter().map(|(_, d)| d).collect();
-        for doc in &docs {
-            self.index_one_text(txn, &tree, self.meta.text_indexes.len() - 1, doc)?;
-        }
         self.auto_save(txn)
     }
 
@@ -618,6 +793,7 @@ impl<P: PageIo> Collection<P> {
         let pos = self.text_pos(name)?;
         self.meta.text_indexes.remove(pos);
         self.text_trees.remove(pos);
+        self.meta.building.retain(|b| b.name != name);
         self.dirty = true;
         self.auto_save(txn)
     }
@@ -631,6 +807,11 @@ impl<P: PageIo> Collection<P> {
         name: &str,
     ) -> ndb_common::Result<()> {
         let pos = self.text_pos(name)?;
+        if self.meta.is_building(name) {
+            return Err(Error::InvalidInput(format!(
+                "index '{name}' is still building"
+            )));
+        }
         let tree = Arc::new(BTree::create(Arc::clone(self.docstore.pool()))?);
         self.meta.text_indexes[pos].root = tree.root_id();
         self.text_trees[pos] = Arc::clone(&tree);
@@ -833,6 +1014,11 @@ impl<P: PageIo> Collection<P> {
     }
 
     fn text_pair(&self, name: &str) -> ndb_common::Result<(&TextIndexDef, &Arc<BTree<P>>)> {
+        if self.meta.is_building(name) {
+            return Err(Error::InvalidInput(format!(
+                "index '{name}' is still building"
+            )));
+        }
         let pos = self.text_pos(name)?;
         Ok((&self.meta.text_indexes[pos], &self.text_trees[pos]))
     }
@@ -997,6 +1183,11 @@ impl<P: PageIo> Collection<P> {
     }
 
     fn vector_pair(&self, name: &str) -> ndb_common::Result<(&VectorIndexDef, &Arc<BTree<P>>)> {
+        if self.meta.is_building(name) {
+            return Err(Error::InvalidInput(format!(
+                "index '{name}' is still building"
+            )));
+        }
         let pos = self.vector_pos(name)?;
         Ok((&self.meta.vector_indexes[pos], &self.vector_trees[pos]))
     }
@@ -1015,6 +1206,19 @@ impl<P: PageIo> Collection<P> {
         field: &str,
         cfg: HnswConfig,
     ) -> ndb_common::Result<()> {
+        self.register_vector_index(txn, name, field, cfg)?;
+        self.backfill_until_done(txn, name)
+    }
+
+    /// Registers a vector index and marks it building — online-build
+    /// entry point (see [`register_index`](Self::register_index)).
+    pub fn register_vector_index(
+        &mut self,
+        txn: &mut Transaction<'_, P>,
+        name: &str,
+        field: &str,
+        cfg: HnswConfig,
+    ) -> ndb_common::Result<()> {
         if self.meta.vector_indexes.iter().any(|d| d.name == name)
             || self.meta.text_indexes.iter().any(|d| d.name == name)
             || self.meta.indexes.iter().any(|d| d.name == name)
@@ -1027,19 +1231,7 @@ impl<P: PageIo> Collection<P> {
             return Err(Error::InvalidInput("vector index dims must be > 0".into()));
         }
         let tree = Arc::new(BTree::create(Arc::clone(self.docstore.pool()))?);
-        let hnsw = HnswIndex::create(Arc::clone(&tree), txn, cfg.clone())?;
-
-        // Backfill — docs whose field already carries a conforming vector.
-        for (_key, entry) in txn.scan_in(&self.pk)? {
-            let bytes = self.docstore.read(&entry)?;
-            let doc = codec::decode(&bytes, &self.meta.dict)?;
-            if let Some(v) = vector_field_value(&doc, field)
-                && v.len() == cfg.dims as usize
-            {
-                hnsw.insert(txn, doc.id.get(), v)?;
-            }
-        }
-
+        HnswIndex::create(Arc::clone(&tree), txn, cfg.clone())?;
         self.meta.vector_indexes.push(VectorIndexDef {
             name: name.to_string(),
             field: field.to_string(),
@@ -1051,6 +1243,10 @@ impl<P: PageIo> Collection<P> {
             root: tree.root_id(),
         });
         self.vector_trees.push(tree);
+        self.meta.building.push(BuildingIndex {
+            kind: 2,
+            name: name.to_string(),
+        });
         self.dirty = true;
         self.auto_save(txn)
     }
@@ -1064,6 +1260,7 @@ impl<P: PageIo> Collection<P> {
         let pos = self.vector_pos(name)?;
         self.meta.vector_indexes.remove(pos);
         self.vector_trees.remove(pos);
+        self.meta.building.retain(|b| b.name != name);
         self.dirty = true;
         self.auto_save(txn)
     }

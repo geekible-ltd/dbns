@@ -392,6 +392,30 @@ impl<'m, P: PageIo> Transaction<'m, P> {
         Ok(out)
     }
 
+    /// Bounded versioned scan: entries with `key >= start_key`, at most
+    /// `limit`, in key order. Same MVCC resolution as [`scan_in`](Self::scan_in)
+    /// but pages through the leaf chain via the raw cursor — the scan
+    /// boundary for chunked index backfill.
+    pub fn scan_in_from(
+        &self,
+        tree: &Arc<BTree<P>>,
+        start_key: &[u8],
+        limit: usize,
+    ) -> ndb_common::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.check_live()?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        let mut cur = tree.seek(start_key)?;
+        while out.len() < limit {
+            let Some(item) = cur.next() else { break };
+            let (k, raw) = item?;
+            let vv = VersionedValue::decode(&raw)?;
+            if let Some(data) = vv.resolve(self.id, self.snapshot_seq) {
+                out.push((k, data));
+            }
+        }
+        Ok(out)
+    }
+
     /// Deletes `key` from `tree` at the snapshot (write txns only).
     pub fn delete_in(&mut self, tree: &Arc<BTree<P>>, key: &[u8]) -> ndb_common::Result<bool> {
         self.require_writer()?;

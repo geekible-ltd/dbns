@@ -1204,18 +1204,25 @@ async fn list_indexes<P: PageIo + Send + Sync + 'static>(
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = coll_for(&st, &txn, &db, &coll)?;
     let m = c.meta();
+    let status_of = |name: &str| -> &str {
+        if m.is_building(name) {
+            "building"
+        } else {
+            "ready"
+        }
+    };
     let mut all = m
         .indexes
         .iter()
-        .map(|i| json!({"name": i.name, "kind": "secondary", "fields": i.fields, "unique": i.unique, "sparse": i.sparse}))
+        .map(|i| json!({"name": i.name, "kind": "secondary", "status": status_of(&i.name), "fields": i.fields, "unique": i.unique, "sparse": i.sparse}))
         .collect::<Vec<_>>();
     all.extend(m.text_indexes.iter().map(|i| {
-        json!({"name": i.name, "kind": "text", "fields": i.fields.iter().map(|f| f.field.clone()).collect::<Vec<_>>()})
+        json!({"name": i.name, "kind": "text", "status": status_of(&i.name), "fields": i.fields.iter().map(|f| f.field.clone()).collect::<Vec<_>>()})
     }));
     all.extend(
         m.vector_indexes
             .iter()
-            .map(|i| json!({"name": i.name, "kind": "vector", "field": i.field, "dims": i.dims})),
+            .map(|i| json!({"name": i.name, "kind": "vector", "status": status_of(&i.name), "field": i.field, "dims": i.dims})),
     );
     Ok(Json(json!({ "indexes": all })))
 }
@@ -1256,7 +1263,7 @@ async fn create_index<P: PageIo + Send + Sync + 'static>(
             }
             let unique = body.get("unique").and_then(J::as_bool).unwrap_or(false);
             let sparse = body.get("sparse").and_then(J::as_bool).unwrap_or(false);
-            c.create_index(&mut txn, &name, &fields, unique, sparse)
+            c.register_index(&mut txn, &name, &fields, unique, sparse)
                 .map_err(ApiError::from)?;
         }
         "text" => {
@@ -1273,7 +1280,7 @@ async fn create_index<P: PageIo + Send + Sync + 'static>(
                 let w = d.get("weight").and_then(J::as_f64).unwrap_or(1.0);
                 fields.push((f.to_string(), w, ndb_analyzer::AnalyzerConfig::default()));
             }
-            c.create_text_index(&mut txn, &name, &fields)
+            c.register_text_index(&mut txn, &name, &fields)
                 .map_err(ApiError::from)?;
         }
         "vector" => {
@@ -1299,7 +1306,7 @@ async fn create_index<P: PageIo + Send + Sync + 'static>(
                     .unwrap_or(200) as usize,
                 ef_search: body.get("efSearch").and_then(J::as_u64).unwrap_or(64) as usize,
             };
-            c.create_vector_index(&mut txn, &name, field, cfg)
+            c.register_vector_index(&mut txn, &name, field, cfg)
                 .map_err(ApiError::from)?;
         }
         k => {
@@ -1310,7 +1317,12 @@ async fn create_index<P: PageIo + Send + Sync + 'static>(
     }
     txn.commit().map_err(ApiError::from)?;
     st.audit(AuditKind::IndexModify, AuditOutcome::Success, Some(&p.0), format!("{db}/{coll}"), format!("create {kind}:{name}"));
-    Ok((StatusCode::CREATED, Json(json!({ "index": name }))))
+    // 202 — the build runs as a background backfill; poll
+    // `indexes/{name}` for `status: ready` (§8.1 online builds).
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "index": name, "status": "building" })),
+    ))
 }
 
 async fn drop_index<P: PageIo + Send + Sync + 'static>(
@@ -1341,8 +1353,26 @@ async fn index_status<P: PageIo + Send + Sync + 'static>(
     st.gate(&p.0, Action::READ, &db, Some(&coll))?;
     let txn = st.engine.txns().begin().map_err(ApiError::from)?;
     let c = coll_for(&st, &txn, &db, &coll)?;
+    // §8.1 online builds: building mark + driver progress/error. A
+    // failed build drops its def, so the error check comes before
+    // `index_kind` (which 404s unknown names).
+    let progress = st.engine.build_progress(&db, &coll, &name);
+    if !c.meta().is_building(&name)
+        && let Some(e) = progress.as_ref().and_then(|p| p.last_error.clone())
+    {
+        return Ok(Json(json!({
+            "name": name, "status": "failed", "error": e,
+            "docs_done": progress.as_ref().map(|p| p.docs_done).unwrap_or(0),
+        })));
+    }
     let kind = index_kind(&c, &name)?;
     let m = c.meta();
+    let (status, error) = if m.is_building(&name) {
+        ("building", progress.as_ref().and_then(|p| p.last_error.clone()))
+    } else {
+        ("ready", None)
+    };
+    let docs_done = progress.as_ref().map(|p| p.docs_done).unwrap_or(0);
     let detail = match kind.as_str() {
         "secondary" => m.indexes.iter().find(|i| i.name == name).map(|i| {
             json!({"fields": i.fields, "unique": i.unique, "sparse": i.sparse, "root": i.root.get()})
@@ -1355,7 +1385,8 @@ async fn index_status<P: PageIo + Send + Sync + 'static>(
         }),
     };
     Ok(Json(json!({
-        "name": name, "kind": kind, "status": "ready",
+        "name": name, "kind": kind, "status": status,
+        "docs_done": docs_done, "error": error,
         "detail": detail.unwrap_or(J::Null),
     })))
 }

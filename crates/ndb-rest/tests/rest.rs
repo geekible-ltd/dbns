@@ -258,6 +258,12 @@ async fn bulk_ops_and_query() {
     assert_eq!(j["docs"][0]["name"], "c");
 }
 
+/// Drain pending index builds — the server's driver task does this in
+/// production; in-process tests drive it synchronously.
+fn drive_builds(e: &Env) {
+    e.engine.drive_index_builds(256).unwrap();
+}
+
 #[tokio::test]
 async fn index_admin_and_explain() {
     let e = env();
@@ -270,7 +276,8 @@ async fn index_admin_and_explain() {
         Some(json!({"name": "by_n", "kind": "secondary", "fields": ["n"]})),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(s, StatusCode::ACCEPTED);
+    drive_builds(&e);
 
     let (s, j) = call(&e.app, "GET", "/collections/app/users/indexes", None).await;
     assert_eq!(s, StatusCode::OK);
@@ -320,7 +327,8 @@ async fn search_endpoints() {
         Some(json!({"name": "t", "kind": "text", "fields": [{"field": "body"}]})),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(s, StatusCode::ACCEPTED);
+    drive_builds(&e);
     for body in ["rust is fast", "rust is safe", "python is flexible"] {
         call(
             &e.app,
@@ -348,7 +356,8 @@ async fn search_endpoints() {
         Some(json!({"name": "v", "kind": "vector", "field": "emb", "dims": 2, "metric": "cosine"})),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(s, StatusCode::ACCEPTED);
+    drive_builds(&e);
     for (name, v) in [("x", [1.0f32, 0.0]), ("y", [0.9, 0.1]), ("z", [0.0, 1.0])] {
         call(
             &e.app,
