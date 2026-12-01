@@ -595,6 +595,104 @@ fn tempfile_tempdir() -> Result<tempfile::TempDir> {
     tempfile::tempdir().map_err(|e| err(format!("tempdir: {e}")))
 }
 
+// ── chain discovery + retention (§18, scheduled backups) ────────────
+
+/// Every manifest directly under `dest`, keyed by id. Directories
+/// without a readable manifest are skipped — a half-written backup
+/// shouldn't poison discovery.
+fn manifests(dest: &Path) -> Result<std::collections::BTreeMap<String, (Manifest, PathBuf)>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(rd) = fs::read_dir(dest) else {
+        return Ok(out); // no dest dir yet = no backups
+    };
+    for e in rd.flatten() {
+        let dir = e.path();
+        if dir.is_dir()
+            && let Ok(m) = Manifest::load(&dir)
+        {
+            out.insert(m.id.clone(), (m, dir));
+        }
+    }
+    Ok(out)
+}
+
+/// The apply-order chain rooted at `root`: the root plus each
+/// incremental that walks back to it via `prev_backup`. Chains are
+/// linear by construction (one child per parent); if two incrementals
+/// share a `prev_backup`, the newer `created_ms` wins so discovery is
+/// still deterministic.
+fn chain_of(
+    all: &std::collections::BTreeMap<String, (Manifest, PathBuf)>,
+    root: &Manifest,
+) -> Vec<PathBuf> {
+    let mut chain = vec![all[&root.id].1.clone()];
+    let mut tip = root.id.clone();
+    loop {
+        let child = all
+            .values()
+            .filter(|(m, _)| m.prev_backup.as_deref() == Some(tip.as_str()))
+            .max_by_key(|(m, _)| m.created_ms)
+            .map(|(m, _)| m.id.clone());
+        match child {
+            Some(id) => {
+                chain.push(all[&id].1.clone());
+                tip = id;
+            }
+            None => return chain,
+        }
+    }
+}
+
+/// The newest full backup plus its incremental chain, in apply order
+/// (`[&full, &inc1, &inc2, …]` for `restore_chain`). Bootstraps the
+/// scheduled-backup state after a restart and feeds `--restore`
+/// automation. Empty when `dest` holds no full backups.
+pub fn latest_chain(dest: &Path) -> Result<Vec<PathBuf>> {
+    let all = manifests(dest)?;
+    let Some((_, (root, _))) = all
+        .iter()
+        .filter(|(_, (m, _))| m.kind == BackupKind::Full)
+        .max_by_key(|(_, (m, _))| m.created_ms)
+        .map(|(id, m)| (id.clone(), m.clone()))
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(chain_of(&all, &root))
+}
+
+/// §18 retention: keep the `retain_full` newest full-backup chains —
+/// each root plus every incremental that walks back to it. Older
+/// chains are deleted wholesale (an incremental without its base is
+/// unrestorable, so chains are removed atomically). Returns the
+/// deleted directories, oldest first.
+pub fn prune(dest: &Path, retain_full: usize) -> Result<Vec<PathBuf>> {
+    let all = manifests(dest)?;
+    let mut roots: Vec<&Manifest> = all
+        .values()
+        .map(|(m, _)| m)
+        .filter(|m| m.kind == BackupKind::Full)
+        .collect();
+    roots.sort_by_key(|m| m.created_ms);
+    // Everything not reachable from a kept root is pruned — this also
+    // drops orphaned incrementals whose root is gone entirely.
+    let mut keep = std::collections::BTreeSet::new();
+    for root in roots.iter().skip(roots.len().saturating_sub(retain_full)) {
+        for dir in chain_of(&all, root) {
+            keep.insert(dir);
+        }
+    }
+    let mut removed = Vec::new();
+    for (m, dir) in all.values() {
+        if keep.contains(dir) {
+            continue;
+        }
+        fs::remove_dir_all(dir).map_err(|e| err(format!("prune {}: {e}", m.id)))?;
+        removed.push(dir.clone());
+    }
+    removed.sort();
+    Ok(removed)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -812,5 +910,66 @@ mod tests {
         let c2 = e.engine.collection(&txn, "d1", "c2").unwrap().unwrap();
         assert_eq!(c2.scan(&txn).unwrap().len(), 4);
         assert_eq!(c2.meta().indexes.len(), 1);
+    }
+
+    #[test]
+    fn latest_chain_orders_full_then_incrementals() {
+        let e = env();
+        let dest = e.tmp.path().join("backups");
+        seed(&e, "d1", "c1", 0, 3);
+        let b1 = full(&dest, &opts(&e)).unwrap();
+        seed(&e, "d1", "c1", 3, 2);
+        let i1 = incremental(&dest, &b1, &opts(&e)).unwrap();
+        seed(&e, "d1", "c1", 5, 2);
+        let i2 = incremental(&dest, &i1, &opts(&e)).unwrap();
+
+        let chain = latest_chain(&dest).unwrap();
+        assert_eq!(chain, vec![b1, i1, i2]);
+    }
+
+    #[test]
+    fn prune_keeps_newest_chains_wholesale() {
+        let e = env();
+        let dest = e.tmp.path().join("backups");
+        let mut roots = Vec::new();
+        // Three chains: full_i + one incremental each.
+        for k in 0..3u64 {
+            seed(&e, "d1", "c1", 7 * k, 2);
+            let b = full(&dest, &opts(&e)).unwrap();
+            // sleep a hair so created_ms ordering is unambiguous
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            seed(&e, "d1", "c1", 7 * k + 2, 1);
+            incremental(&dest, &b, &opts(&e)).unwrap();
+            roots.push(b);
+        }
+        assert_eq!(manifests(&dest).unwrap().len(), 6);
+
+        let removed = prune(&dest, 2).unwrap();
+        // The oldest chain — its full + incremental — is gone.
+        assert_eq!(removed.len(), 2);
+        let left = manifests(&dest).unwrap();
+        assert_eq!(left.len(), 4);
+        assert!(!left.contains_key(roots[0].file_name().unwrap().to_str().unwrap()));
+        // The newest chain is intact and restorable.
+        let chain = latest_chain(&dest).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], *roots.last().unwrap());
+    }
+
+    #[test]
+    fn prune_tolerates_orphans_and_empty() {
+        let e = env();
+        let dest = e.tmp.path().join("backups");
+        assert!(prune(&dest, 1).unwrap().is_empty());
+        assert!(latest_chain(&dest).unwrap().is_empty());
+        // An incremental with a missing base is pruned rather than
+        // poison discovery.
+        seed(&e, "d1", "c1", 0, 1);
+        let b = full(&dest, &opts(&e)).unwrap();
+        seed(&e, "d1", "c1", 1, 1);
+        let i = incremental(&dest, &b, &opts(&e)).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
+        let removed = prune(&dest, 1).unwrap();
+        assert_eq!(removed, vec![i]);
     }
 }

@@ -515,8 +515,33 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       auto-rebalance places replicas on node 4 → rf=3 convergence →
       drain evacuates → docs readable throughout. Follow-up: gRPC
       admin surface parity, drain+remove as one op.
-- [ ] P11-W2 backup automation — scheduled full/incremental +
-      retention (spec §18)
+- [x] **P11-W2 backup automation** (§18): `backup:` config section
+      (`enabled`, `dir`, `full_interval_seconds` default 86400,
+      `incremental_interval_seconds` default 3600, `retain_full`
+      default 7, `sealed`) — validated like every other section
+      (dir required + distinct from storage.path, non-zero
+      intervals/retain). `ndb-server` spawns `backup_scheduler`
+      when enabled: due-times are derived from manifests on disk
+      via `ndb_backup::latest_chain`, so a restart continues the
+      newest chain rather than starting a second; each pass runs
+      `full`/`incremental` on a blocking thread, audits
+      (`AuditKind::Backup`, Success and Failure alike), then
+      `prune`s. Sealed schedules resolve `NDB_BACKUP_KEY` once at
+      boot — sealed+missing env fails the boot rather than ever
+      writing an unsealed archive; `MasterKey` is `Arc`ed in (key
+      material isn't `Clone`). `ndb-backup` gains chain discovery:
+      `latest_chain` (newest full + its incrementals in apply
+      order, also usable for `--restore` automation) and `prune`
+      (keeps the N newest full chains wholesale — an incremental
+      without its base is unrestorable, so chains delete
+      atomically; orphaned incrementals whose base is gone are
+      dropped rather than poisoning discovery). Tests: 3 new crate
+      tests (chain ordering, wholesale retention, orphan/empty
+      tolerance) + e2e `tests/backup_schedule.rs` — real server:
+      full lands immediately, incrementals chain via prev_backup
+      on the 1s cadence, third full prunes chain one leaving
+      retain=2. Follow-up: cross-version restore validation,
+      archive compression.
 - [ ] P11-W3 operational metrics — §24 families through `metrics`
       facade (storage/WAL/buffer, query, security, distributed)
 - [ ] P11-W4 online index builds — background backfill + progress

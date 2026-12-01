@@ -45,6 +45,8 @@ pub struct Config {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub monitoring: MonitoringConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
 }
 
 const fn default_config_version() -> u16 {
@@ -99,6 +101,34 @@ pub struct ClusterConfig {
     /// drive; manual `POST /admin/cluster/rebalance` still works.
     #[serde(default = "default_rebalance_interval")]
     pub rebalance_interval_seconds: u64,
+}
+
+/// Scheduled backup automation (§18, Phase 11) — the server runs
+/// full/incremental cycles into `dir` and prunes old chains.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    /// Run the backup scheduler after boot.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Directory the scheduler writes `backup-*` archives into.
+    #[serde(default)]
+    pub dir: PathBuf,
+    /// Seconds between full backups (each starts a new chain).
+    #[serde(default = "default_backup_full_interval")]
+    pub full_interval_seconds: u64,
+    /// Seconds between incrementals on the latest chain.
+    #[serde(default = "default_backup_incremental_interval")]
+    pub incremental_interval_seconds: u64,
+    /// Full-backup chains to keep — older chains are deleted
+    /// wholesale after each successful backup.
+    #[serde(default = "default_backup_retain")]
+    pub retain_full: u32,
+    /// Seal scheduled archives under the `NDB_BACKUP_KEY` env KEK.
+    /// Boot fails when enabled+sealed and the env var is absent —
+    /// never silently writes an unsealed archive.
+    #[serde(default)]
+    pub sealed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -284,6 +314,15 @@ const fn default_virtual_shards() -> u32 {
 const fn default_rebalance_interval() -> u64 {
     60
 }
+const fn default_backup_full_interval() -> u64 {
+    86_400
+}
+const fn default_backup_incremental_interval() -> u64 {
+    3_600
+}
+const fn default_backup_retain() -> u32 {
+    7
+}
 const fn default_page_size() -> u32 {
     16 * 1024
 }
@@ -451,6 +490,19 @@ impl Default for MonitoringConfig {
     }
 }
 
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: PathBuf::new(),
+            full_interval_seconds: default_backup_full_interval(),
+            incremental_interval_seconds: default_backup_incremental_interval(),
+            retain_full: default_backup_retain(),
+            sealed: false,
+        }
+    }
+}
+
 impl Config {
     /// Loads and validates configuration from a YAML file.
     ///
@@ -516,6 +568,23 @@ impl Config {
             }
             if self.cluster.seeds.iter().any(|s| s.trim().is_empty()) {
                 problems.push("cluster.seeds must not contain empty addresses".into());
+            }
+        }
+        if self.backup.enabled {
+            if self.backup.dir.as_os_str().is_empty() {
+                problems.push("backup.dir is required when backup.enabled".into());
+            }
+            if self.backup.full_interval_seconds == 0 {
+                problems.push("backup.full_interval_seconds must be non-zero".into());
+            }
+            if self.backup.incremental_interval_seconds == 0 {
+                problems.push("backup.incremental_interval_seconds must be non-zero".into());
+            }
+            if self.backup.retain_full == 0 {
+                problems.push("backup.retain_full must be non-zero".into());
+            }
+            if self.backup.dir == self.storage.path {
+                problems.push("backup.dir must differ from storage.path".into());
             }
         }
         if self.security.tls_enabled {

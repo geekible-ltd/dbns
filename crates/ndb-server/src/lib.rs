@@ -279,6 +279,45 @@ pub async fn run_opts(config_path: &Path, opts: RunOpts) -> Result<()> {
         }
     });
 
+    // ---- scheduled backups (§18, Phase 11) --------------------------------
+    if config.backup.enabled {
+        // Sealed schedules resolve their KEK once here — a sealed
+        // schedule that cannot seal fails the boot rather than ever
+        // writing an unsealed archive.
+        let kek = if config.backup.sealed {
+            match std::env::var("NDB_BACKUP_KEY") {
+                Ok(k) if !k.is_empty() => Some(Arc::new(
+                    ndb_crypto::MasterKey::from_bytes(k.as_bytes())
+                        .map_err(|e| Error::Config(format!("NDB_BACKUP_KEY: {e}")))?,
+                )),
+                _ => {
+                    return Err(Error::Config(
+                        "backup.sealed requires NDB_BACKUP_KEY in the environment".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        tokio::spawn(backup_scheduler(
+            Arc::clone(&engine),
+            config.storage.path.clone(),
+            config.node.id.clone(),
+            config.storage.page_size,
+            config.backup.clone(),
+            audit.clone(),
+            kek,
+        ));
+        info!(
+            dir = %config.backup.dir.display(),
+            full_s = config.backup.full_interval_seconds,
+            inc_s = config.backup.incremental_interval_seconds,
+            retain = config.backup.retain_full,
+            sealed = config.backup.sealed,
+            "scheduled backups enabled (§18)"
+        );
+    }
+
     use ndb_grpc::proto::{
         administration_service_server::AdministrationServiceServer as Admin,
         cluster_service_server::ClusterServiceServer as Cluster,
@@ -529,4 +568,123 @@ fn rustls_server_config(t: &TlsMaterial) -> Result<rustls::ServerConfig> {
     }
     .map_err(|e| Error::Config(format!("TLS identity: {e}")))?;
     Ok(cfg)
+}
+
+// ── scheduled backups (§18, Phase 11) ────────────────────────────────
+
+/// Long-running backup scheduler — alternates full and incremental
+/// cycles into `cfg.dir` on the configured cadence, prunes old chains
+/// to `retain_full`, and audits every event. State is re-derived from
+/// `latest_chain` each pass, so a restart continues the newest chain
+/// instead of starting a spurious second one. A failed backup logs +
+/// audits and the loop continues — it never kills the node.
+async fn backup_scheduler(
+    engine: Arc<ndb_index::Engine<StorageFile>>,
+    storage_dir: PathBuf,
+    node_id: String,
+    page_size: u32,
+    cfg: ndb_config::BackupConfig,
+    audit: Option<Arc<ndb_audit::Audit>>,
+    kek: Option<Arc<ndb_crypto::MasterKey>>,
+) {
+    let emit = |outcome, target: String, detail: String| {
+        if let Some(a) = &audit {
+            let _ = a.try_emit(
+                ndb_audit::AuditKind::Backup,
+                outcome,
+                None,
+                target,
+                detail,
+            );
+        }
+    };
+    loop {
+        // Derive due-times from manifests on disk — a restart picks up
+        // where the previous process left off.
+        let chain = ndb_backup::latest_chain(&cfg.dir).unwrap_or_default();
+        let created_of = |dir: &Path| {
+            ndb_backup::Manifest::load(dir).ok().map(|m| m.created_ms)
+        };
+        let now = now_ms();
+        let due_full = chain
+            .first()
+            .and_then(|d| created_of(d))
+            .map(|c| c + cfg.full_interval_seconds * 1000)
+            .unwrap_or(0); // no chain → full due immediately
+        let due_inc = chain
+            .last()
+            .and_then(|d| created_of(d))
+            .map(|c| c + cfg.incremental_interval_seconds * 1000)
+            .unwrap_or(0);
+        let do_full = chain.is_empty() || due_full <= due_inc;
+        tokio::time::sleep(std::time::Duration::from_millis(
+            due_full.min(due_inc).saturating_sub(now),
+        ))
+        .await;
+
+        let engine = Arc::clone(&engine);
+        let storage_dir = storage_dir.clone();
+        let node_id = node_id.clone();
+        let kek = kek.clone();
+        let dest = cfg.dir.clone();
+        let prev = if do_full {
+            None
+        } else {
+            chain.last().cloned()
+        };
+        let ran = tokio::task::spawn_blocking(move || {
+            let opts = ndb_backup::CreateOpts {
+                engine: &engine,
+                storage_dir: &storage_dir,
+                node_id,
+                encrypt_with: kek.as_deref(),
+                page_size,
+            };
+            match prev {
+                Some(p) => ndb_backup::incremental(&dest, &p, &opts),
+                None => ndb_backup::full(&dest, &opts),
+            }
+        })
+        .await;
+        match ran {
+            Ok(Ok(dir)) => {
+                emit(
+                    ndb_audit::AuditOutcome::Success,
+                    dir.display().to_string(),
+                    if do_full {
+                        "scheduled full".into()
+                    } else {
+                        "scheduled incremental".into()
+                    },
+                );
+                match ndb_backup::prune(&cfg.dir, cfg.retain_full as usize) {
+                    Ok(removed) if !removed.is_empty() => {
+                        emit(
+                            ndb_audit::AuditOutcome::Success,
+                            cfg.dir.display().to_string(),
+                            format!("retention pruned {} chains", removed.len()),
+                        );
+                    }
+                    Err(e) => warn!(error = %e, "backup retention prune failed"),
+                    _ => {}
+                }
+            }
+            Ok(Err(e)) => {
+                warn!(error = %e, "scheduled backup failed");
+                emit(
+                    ndb_audit::AuditOutcome::Failure,
+                    cfg.dir.display().to_string(),
+                    format!("scheduled backup failed: {e}"),
+                );
+            }
+            Err(e) => warn!(error = %e, "backup task panicked"),
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
