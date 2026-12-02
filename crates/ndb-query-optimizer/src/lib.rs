@@ -29,10 +29,13 @@ enum AccessChoice {
 }
 
 /// Plan cache keyed by a canonical shape string (§13). Values store the
-/// `AccessChoice` — never a `Plan`, which embeds literal values.
+/// `(stats_epoch, AccessChoice)` pair — never a `Plan`, which embeds
+/// literal values. The epoch tags the statistics generation the choice
+/// was made against: a stale epoch re-chooses and overwrites in place,
+/// keeping the cache bounded by the number of distinct query shapes.
 #[derive(Default)]
 pub struct Optimizer {
-    cache: Mutex<HashMap<String, AccessChoice>>,
+    cache: Mutex<HashMap<String, (u64, AccessChoice)>>,
 }
 
 impl Optimizer {
@@ -90,14 +93,19 @@ impl Optimizer {
     pub fn optimize(&self, q: &FindQuery, stats: &PlanStats) -> ndb_common::Result<Plan> {
         let key = Self::shape_key(q);
         let cached = self.cache.lock().unwrap().get(&key).cloned();
-        if let Some(choice) = cached
+        if let Some((epoch, choice)) = cached
+            && epoch == stats.stats_epoch
             && let Some(p) = self.materialize(q, &choice, stats)?
         {
             return Ok(p);
         }
-        // Miss or stale choice (index dropped since caching) — choose fresh.
+        // Miss, stale epoch, or stale choice (index dropped since
+        // caching) — choose fresh and overwrite in place.
         let (choice, plan) = self.choose(q, stats)?;
-        self.cache.lock().unwrap().insert(key, choice);
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(key, (stats.stats_epoch, choice));
         Ok(plan)
     }
 
@@ -181,20 +189,20 @@ impl Optimizer {
                 if let Some(idx) = stats.indexes.iter().find(|i| i.name == best.index_name)
                     && let Some(path) = ordered_scan(q, idx, &best)
                 {
+                    let est = est_docs(stats, &best.index_name, best.selectivity);
                     explain.push(format!(
-                        "access: index '{}' ordered scan (est {:.0}% selectivity)",
+                        "access: index '{}' ordered scan (est {:.0}% selectivity, ~{est} entries)",
                         best.index_name,
                         best.selectivity * 100.0
                     ));
-                    let est = ((n as f64) * best.selectivity).max(1.0) as u64;
                     assemble(q, path, &best.consumed, est, explain)
                 } else {
+                    let est = est_docs(stats, &best.index_name, best.selectivity);
                     explain.push(format!(
-                        "access: index '{}' range scan (est {:.0}% selectivity)",
+                        "access: index '{}' range scan (est {:.0}% selectivity, ~{est} entries)",
                         best.index_name,
                         best.selectivity * 100.0
                     ));
-                    let est = ((n as f64) * best.selectivity).max(1.0) as u64;
                     assemble(
                         q,
                         AccessPath::IndexScan {
@@ -308,12 +316,12 @@ impl Optimizer {
                 && let Some(idx) = stats.indexes.iter().find(|i| i.name == best.index_name)
                 && let Some(path) = ordered_scan(q, idx, best)
             {
+                let est = est_docs(stats, &best.index_name, best.selectivity);
                 explain.push(format!(
-                    "access: index '{}' ordered scan (est {:.0}% selectivity)",
+                    "access: index '{}' ordered scan (est {:.0}% selectivity, ~{est} entries)",
                     best.index_name,
                     best.selectivity * 100.0
                 ));
-                let est = ((n as f64) * best.selectivity).max(1.0) as u64;
                 let mut p = assemble(q, path, &best.consumed, est, explain);
                 self.order_residual(&mut p);
                 return Ok((AccessChoice::Index(best.index_name.clone()), p));
@@ -323,7 +331,7 @@ impl Optimizer {
             // compare its walk bound against the filter winner's est.
             let ordered = ordered_candidates(q, stats);
             let best_ordered = ordered.iter().min_by_key(|(_, _, est)| *est);
-            let filter_est = best.map(|b| ((n as f64) * b.selectivity).max(1.0) as u64);
+            let filter_est = best.map(|b| est_docs(stats, &b.index_name, b.selectivity));
             if let Some((idx, path, est)) = best_ordered
                 && filter_est.is_none_or(|fe| *est <= fe)
             {
@@ -337,12 +345,12 @@ impl Optimizer {
             }
 
             if let Some(best) = best {
+                let est = est_docs(stats, &best.index_name, best.selectivity);
                 explain.push(format!(
-                    "access: index '{}' range scan (est {:.0}% selectivity)",
+                    "access: index '{}' range scan (est {:.0}% selectivity, ~{est} entries)",
                     best.index_name,
                     best.selectivity * 100.0
                 ));
-                let est = ((n as f64) * best.selectivity).max(1.0) as u64;
                 let mut p = assemble(
                     q,
                     AccessPath::IndexScan {
@@ -403,6 +411,20 @@ impl Optimizer {
             },
         });
     }
+}
+
+/// Estimated entries an index candidate touches: `selectivity` × the
+/// index's real entry count (sparse indexes scan fewer than `doc_count`).
+/// `key_count == 0` means stats unknown — fall back to doc-scale.
+fn est_docs(stats: &PlanStats, index_name: &str, selectivity: f64) -> u64 {
+    let base = stats
+        .indexes
+        .iter()
+        .find(|i| i.name == index_name)
+        .map(|i| i.key_count)
+        .filter(|&c| c > 0)
+        .unwrap_or_else(|| stats.doc_count.max(1));
+    (base as f64 * selectivity).max(1.0) as u64
 }
 
 /// Leading index fields pinned to a single point value by a range
@@ -560,6 +582,7 @@ fn pk_consumed(filter: &Expr) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndb_btree::key::encode_composite;
     use ndb_document::Value;
 
     fn q(lit: &str) -> FindQuery {
@@ -607,5 +630,116 @@ mod tests {
         let p2 = opt.optimize(&q2, &stats).unwrap();
         assert_eq!(p2.limit, Some(7));
         assert_eq!(p2.sort.len(), 1);
+    }
+
+    /// Index stats for `age` over [0, 100] — entry keys carry the doc-id
+    /// suffix for non-unique indexes; only part[0] matters here.
+    fn age_index(name: &str, unique: bool, key_count: u64) -> IndexView {
+        IndexView {
+            name: name.into(),
+            fields: vec!["age".into()],
+            unique,
+            key_count,
+            min_key: encode_composite(&[KeyPart::UInt(0), KeyPart::UInt(1)]),
+            max_key: encode_composite(&[KeyPart::UInt(100), KeyPart::UInt(key_count)]),
+        }
+    }
+
+    fn age_query(op: CmpOp, v: u64) -> FindQuery {
+        FindQuery {
+            database: "d".into(),
+            collection: "c".into(),
+            filter: Some(Expr::Cmp {
+                field: "age".into(),
+                op,
+                value: Value::UInt(v),
+            }),
+            projection: None,
+            sort: vec![],
+            limit: None,
+            skip: 0,
+        }
+    }
+
+    #[test]
+    fn range_selectivity_uses_real_index_bounds() {
+        // Index over ages 0..=100 with 1000 entries: `age >= 25` spans
+        // 75% of the observed range — the uniform assumption says ~750
+        // entries, not the old flat 0.33 × doc_count.
+        let stats = PlanStats {
+            doc_count: 1000,
+            indexes: vec![age_index("by_age", false, 1000)],
+            ..Default::default()
+        };
+        let cands = index_candidates(&age_query(CmpOp::Gte, 25).filter.unwrap(), &stats).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert!((cands[0].selectivity - 0.75).abs() < 0.01, "sel {}", cands[0].selectivity);
+
+        let opt = Optimizer::new();
+        let p = opt.optimize(&age_query(CmpOp::Gte, 25), &stats).unwrap();
+        assert_eq!(p.est_scanned, 750);
+        assert!(
+            p.explain.iter().any(|l| l.contains("~750 entries")),
+            "explain must carry the real estimate: {:?}",
+            p.explain
+        );
+
+        // Missing bounds → heuristic fallback (0.33 × doc_count).
+        let mut no_bounds = stats.clone();
+        no_bounds.indexes[0].min_key.clear();
+        no_bounds.indexes[0].max_key.clear();
+        let p = opt.optimize(&age_query(CmpOp::Gte, 25), &no_bounds).unwrap();
+        assert_eq!(p.est_scanned, 330);
+    }
+
+    #[test]
+    fn stats_epoch_invalidates_cached_choice() {
+        let opt = Optimizer::new();
+        // Epoch 1: only non-unique `a` — wins by default (eq sel 0.1).
+        let stats1 = PlanStats {
+            doc_count: 1000,
+            stats_epoch: 1,
+            indexes: vec![IndexView {
+                name: "a".into(),
+                fields: vec!["name".into()],
+                unique: false,
+                key_count: 1000,
+                min_key: Vec::new(),
+                max_key: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let p1 = opt.optimize(&q("x"), &stats1).unwrap();
+        let AccessPath::IndexScan { index, .. } = &p1.access else {
+            panic!("expected index scan, got {:?}", p1.access);
+        };
+        assert_eq!(index, "a");
+
+        // Epoch 2: same shape, `a` still present, but unique `b` on the
+        // same field is strictly better (sel 1/n). A shape-only cache
+        // would keep serving `a`; the epoch must force a re-choose.
+        let mut stats2 = stats1.clone();
+        stats2.stats_epoch = 2;
+        stats2.indexes.push(IndexView {
+            name: "b".into(),
+            fields: vec!["name".into()],
+            unique: true,
+            key_count: 1000,
+            min_key: Vec::new(),
+            max_key: Vec::new(),
+        });
+        let p2 = opt.optimize(&q("x"), &stats2).unwrap();
+        let AccessPath::IndexScan { index, .. } = &p2.access else {
+            panic!("expected index scan, got {:?}", p2.access);
+        };
+        assert_eq!(index, "b", "epoch bump must re-choose against fresh stats");
+
+        // Same epoch + same stats → the better choice is served from cache.
+        let p3 = opt.optimize(&q("y"), &stats2).unwrap();
+        let AccessPath::IndexScan { index, .. } = &p3.access else {
+            panic!("expected index scan, got {:?}", p3.access);
+        };
+        assert_eq!(index, "b");
+        assert_eq!(opt.cache_len(), 1, "epoch-keyed entries overwrite in place");
     }
 }

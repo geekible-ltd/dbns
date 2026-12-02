@@ -7,7 +7,7 @@
 //! optimiser's job (spec §13 — the optimiser is independent of the parser
 //! and the planner).
 
-use ndb_btree::key::{KeyPart, encode_composite};
+use ndb_btree::key::{KeyPart, decode_composite, encode_composite};
 use ndb_document::Value;
 use ndb_query_ast::*;
 
@@ -17,6 +17,12 @@ pub struct IndexView {
     pub name: String,
     pub fields: Vec<String>,
     pub unique: bool,
+    /// Live entry count (0 = unknown → fall back to `doc_count` scale).
+    pub key_count: u64,
+    /// Smallest/largest entry keys (empty = unknown). Bounds selectivity
+    /// estimates; stale bounds only degrade accuracy, never correctness.
+    pub min_key: Vec<u8>,
+    pub max_key: Vec<u8>,
 }
 
 /// One full-text index as the planner sees it.
@@ -35,6 +41,9 @@ pub struct PlanStats {
     pub text_indexes: Vec<TextIndexView>,
     /// HNSW indexes — `VectorIndexView { name, field }` (§10.2).
     pub vector_indexes: Vec<VectorIndexView>,
+    /// Statistics generation (bumped on every meta save). The plan cache
+    /// keys on it so index/stat changes invalidate cached picks.
+    pub stats_epoch: u64,
 }
 
 /// Slim view of a vector index for plan resolution.
@@ -262,7 +271,19 @@ pub fn index_candidates(filter: &Expr, stats: &PlanStats) -> ndb_common::Result<
                         upper.as_ref().map(|(_, inc, _)| *inc).unwrap_or(false),
                     ));
                 }
-                selectivity *= 0.33;
+                // Real range selectivity only exists for a range on the
+                // index's *first* field: an equality prefix shifts the
+                // range into a per-prefix sub-space the stats can't bound.
+                selectivity *= if fi == 0 {
+                    range_fraction(
+                        idx,
+                        lower.as_ref().map(|(b, _, _)| b),
+                        upper.as_ref().map(|(b, _, _)| b),
+                    )
+                    .unwrap_or(0.33)
+                } else {
+                    0.33
+                };
                 break;
             }
             break; // no conjunct on this field → prefix ends
@@ -292,6 +313,41 @@ pub fn index_candidates(filter: &Expr, stats: &PlanStats) -> ndb_common::Result<
         });
     }
     Ok(out)
+}
+
+/// Numeric value of a `KeyPart` for span arithmetic — `None` for
+/// non-numeric kinds (bounds then fall back to the flat heuristic).
+fn part_num(p: &KeyPart) -> Option<f64> {
+    match p {
+        KeyPart::UInt(u) => Some(*u as f64),
+        KeyPart::Int(i) => Some(*i as f64),
+        KeyPart::Float(f) => Some(*f),
+        _ => None,
+    }
+}
+
+/// Estimated fraction of an index's entries inside a range on its first
+/// field, from the persisted min/max entry keys: `|hi − lo| / |max − min|`
+/// under a uniform-distribution assumption. A missing bound side falls
+/// back to that end of the observed range. `None` when the stored bounds
+/// or the query bounds aren't numeric — the caller keeps the heuristic.
+fn range_fraction(
+    idx: &IndexView,
+    lower: Option<&KeyPart>,
+    upper: Option<&KeyPart>,
+) -> Option<f64> {
+    if idx.min_key.is_empty() || idx.max_key.is_empty() {
+        return None;
+    }
+    let min_p = decode_composite(&idx.min_key)?.into_iter().next()?;
+    let max_p = decode_composite(&idx.max_key)?.into_iter().next()?;
+    let lo = part_num(lower.unwrap_or(&min_p))?;
+    let hi = part_num(upper.unwrap_or(&max_p))?;
+    let span = part_num(&max_p)? - part_num(&min_p)?;
+    if span <= 0.0 {
+        return None;
+    }
+    Some(((hi - lo) / span).clamp(0.0, 1.0))
 }
 
 /// Maps a `Value` to an index `KeyPart` — same mapping the index uses so

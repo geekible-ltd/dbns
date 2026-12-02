@@ -346,6 +346,9 @@ impl QueryEngine {
                     name: d.name.clone(),
                     fields: d.fields.clone(),
                     unique: d.unique,
+                    key_count: d.stats.key_count,
+                    min_key: d.stats.min_key.clone(),
+                    max_key: d.stats.max_key.clone(),
                 })
                 .collect(),
             text_indexes: coll
@@ -368,6 +371,7 @@ impl QueryEngine {
                     field: d.field.clone(),
                 })
                 .collect(),
+            stats_epoch: coll.meta().stats_epoch,
         }
     }
 

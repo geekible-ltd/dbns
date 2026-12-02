@@ -224,6 +224,7 @@ impl<P: PageIo> Engine<P> {
             text_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             building: Vec::new(),
+            stats_epoch: 0,
         };
         txn.insert(&key, &meta.encode())?;
         Ok(id)

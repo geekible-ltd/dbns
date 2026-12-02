@@ -23,6 +23,41 @@ use ndb_document::{DataType, FieldDictionary, Schema};
 /// tuples; `sparse` skips documents missing an indexed field. Ordered and
 /// range access come free from the B+Tree's key order; partial (predicate)
 /// indexes wait for the query engine's expression evaluator.
+/// Per-index statistics the cost optimiser reads (§13): entry count plus
+/// the smallest/largest *entry keys* currently held. `key_count` is
+/// maintained incrementally by the write/remove/backfill paths; bounds
+/// extend on insert, `min_key` is rescanned when the boundary entry is
+/// removed, and `max_key` is left stale on boundary deletes (no reverse
+/// cursor — it overestimates until the next insert above, which is a
+/// bounded, conservative error for selectivity). Empty bounds = unknown
+/// → the planner falls back to heuristics.
+///
+/// Stats are advisory: a rolled-back write can drift the counters, and
+/// stale bounds never change results — only estimated costs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IndexStats {
+    /// Live entries in the index tree.
+    pub key_count: u64,
+    /// Smallest entry key (full index-tree key, doc-id suffix included
+    /// for non-unique indexes). Empty = unknown.
+    pub min_key: Vec<u8>,
+    /// Largest entry key; may overestimate after boundary deletes.
+    pub max_key: Vec<u8>,
+}
+
+impl IndexStats {
+    /// Fold an inserted entry key into the bounds and count.
+    pub fn note_insert(&mut self, key: &[u8]) {
+        self.key_count += 1;
+        if self.min_key.is_empty() || key < self.min_key.as_slice() {
+            self.min_key = key.to_vec();
+        }
+        if self.max_key.is_empty() || key > self.max_key.as_slice() {
+            self.max_key = key.to_vec();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexDef {
     pub name: String,
@@ -30,6 +65,8 @@ pub struct IndexDef {
     pub unique: bool,
     pub sparse: bool,
     pub root: PageId,
+    /// Maintained entry statistics (see `IndexStats`).
+    pub stats: IndexStats,
 }
 
 /// One analysed field inside a text index — per-field weight (spec §9.3)
@@ -99,6 +136,9 @@ pub struct CollectionMeta {
     /// Indexes registered but still backfilling (§8.1 online builds) —
     /// planner-invisible until empty.
     pub building: Vec<BuildingIndex>,
+    /// Monotonic counter bumped on every persisted meta save — the plan
+    /// cache keys on it so stat changes invalidate cached access picks.
+    pub stats_epoch: u64,
 }
 
 impl CollectionMeta {
@@ -194,6 +234,19 @@ impl CollectionMeta {
             put_u16(&mut out, b.name.len() as u16);
             out.extend_from_slice(b.name.as_bytes());
         }
+        // Index stats + epoch (appended — older decoders stop earlier).
+        // Keyed by index name so index add/remove order doesn't matter.
+        put_u64(&mut out, self.stats_epoch);
+        put_u16(&mut out, self.indexes.len() as u16);
+        for idx in &self.indexes {
+            put_u16(&mut out, idx.name.len() as u16);
+            out.extend_from_slice(idx.name.as_bytes());
+            put_u64(&mut out, idx.stats.key_count);
+            put_u16(&mut out, idx.stats.min_key.len() as u16);
+            out.extend_from_slice(&idx.stats.min_key);
+            put_u16(&mut out, idx.stats.max_key.len() as u16);
+            out.extend_from_slice(&idx.stats.max_key);
+        }
         out
     }
 
@@ -254,6 +307,7 @@ impl CollectionMeta {
                 unique,
                 sparse,
                 root,
+                stats: IndexStats::default(),
             });
         }
         let dblen = r.u16()? as usize;
@@ -341,6 +395,30 @@ impl CollectionMeta {
                 building.push(BuildingIndex { kind, name });
             }
         }
+        // Index stats + epoch are a fourth trailing extension.
+        let mut stats_epoch = 0;
+        if r.pos < buf.len() {
+            stats_epoch = r.u64()?;
+            let n = r.u16()? as usize;
+            for _ in 0..n {
+                let nlen = r.u16()? as usize;
+                let sname = String::from_utf8(r.bytes(nlen)?.to_vec())
+                    .map_err(|_| Error::Corruption("meta: bad utf8 stats name".into()))?;
+                let key_count = r.u64()?;
+                let mlen = r.u16()? as usize;
+                let min_key = r.bytes(mlen)?.to_vec();
+                let xlen = r.u16()? as usize;
+                let max_key = r.bytes(xlen)?.to_vec();
+                let stats = IndexStats {
+                    key_count,
+                    min_key,
+                    max_key,
+                };
+                if let Some(def) = indexes.iter_mut().find(|d| d.name == sname) {
+                    def.stats = stats;
+                }
+            }
+        }
         r.expect_end()?;
         Ok(CollectionMeta {
             id,
@@ -354,6 +432,7 @@ impl CollectionMeta {
             text_indexes,
             vector_indexes,
             building,
+            stats_epoch,
         })
     }
 }

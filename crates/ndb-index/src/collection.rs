@@ -149,6 +149,10 @@ impl<P: PageIo> Collection<P> {
     fn auto_save(&mut self, txn: &mut Transaction<'_, P>) -> ndb_common::Result<()> {
         self.sync_roots();
         if self.dirty {
+            // The epoch goes in before encoding so the persisted counter
+            // and the in-memory one stay identical — plan caches keyed on
+            // it invalidate on the first save after any stat change.
+            self.meta.stats_epoch += 1;
             txn.insert_in(&self.catalog, &self.catalog_key, &self.meta.encode())?;
             self.dirty = false;
         }
@@ -449,6 +453,7 @@ impl<P: PageIo> Collection<P> {
             unique,
             sparse,
             root: tree.root_id(),
+            stats: crate::meta::IndexStats::default(),
         });
         self.index_trees.push(tree);
         self.meta.building.push(BuildingIndex {
@@ -511,7 +516,11 @@ impl<P: PageIo> Collection<P> {
                             // same doc already indexed — skip
                         }
                         Some(_) => {} // non-unique key carries doc-id — present = done
-                        None => txn.insert_in(&tree, &k, &v)?,
+                        None => {
+                            txn.insert_in(&tree, &k, &v)?;
+                            self.meta.indexes[pos].stats.note_insert(&k);
+                            self.dirty = true;
+                        }
                     }
                 }
             } else if let Some(pos) =
@@ -788,11 +797,14 @@ impl<P: PageIo> Collection<P> {
         }
         let def = self.meta.indexes[pos].clone();
         let tree = Arc::new(BTree::create(Arc::clone(self.docstore.pool()))?);
+        let mut stats = crate::meta::IndexStats::default();
         for (_id, doc) in self.scan(txn)? {
             if let Some((k, v)) = index::entry(&def, &doc.fields, doc.id.get())? {
                 txn.insert_in(&tree, &k, &v)?;
+                stats.note_insert(&k);
             }
         }
+        self.meta.indexes[pos].stats = stats;
         self.meta.indexes[pos].root = tree.root_id();
         self.index_trees[pos] = tree;
         self.dirty = true;
@@ -820,10 +832,12 @@ impl<P: PageIo> Collection<P> {
         txn: &mut Transaction<'_, P>,
         doc: &Document,
     ) -> ndb_common::Result<()> {
-        for (def, tree) in self.meta.indexes.iter().zip(&self.index_trees) {
+        for pos in 0..self.meta.indexes.len() {
+            let tree = Arc::clone(&self.index_trees[pos]);
+            let def = &self.meta.indexes[pos];
             if let Some((k, v)) = index::entry(def, &doc.fields, doc.id.get())? {
                 if def.unique
-                    && let Some(owner) = txn.get_in(tree, &k)?
+                    && let Some(owner) = txn.get_in(&tree, &k)?
                 {
                     let owner = index::entry_docid(&owner)?.get();
                     if owner != doc.id.get() {
@@ -833,7 +847,9 @@ impl<P: PageIo> Collection<P> {
                         )));
                     }
                 }
-                txn.insert_in(tree, &k, &v)?;
+                txn.insert_in(&tree, &k, &v)?;
+                self.meta.indexes[pos].stats.note_insert(&k);
+                self.dirty = true;
             }
         }
         Ok(())
@@ -844,9 +860,28 @@ impl<P: PageIo> Collection<P> {
         txn: &mut Transaction<'_, P>,
         doc: &Document,
     ) -> ndb_common::Result<()> {
-        for (def, tree) in self.meta.indexes.iter().zip(&self.index_trees) {
+        for pos in 0..self.meta.indexes.len() {
+            let tree = Arc::clone(&self.index_trees[pos]);
+            let def = &self.meta.indexes[pos];
             if let Some((k, _)) = index::entry(def, &doc.fields, doc.id.get())? {
-                txn.delete_in(tree, &k)?;
+                txn.delete_in(&tree, &k)?;
+                let stats = &mut self.meta.indexes[pos].stats;
+                stats.key_count = stats.key_count.saturating_sub(1);
+                if stats.min_key == k {
+                    // Boundary delete — the new minimum is the first live
+                    // entry after this one (the cursor skips the
+                    // tombstone this txn just wrote). The max bound is
+                    // left stale: there is no reverse cursor, and an
+                    // overestimate only pessimises selectivity until the
+                    // next insert above it.
+                    stats.min_key = txn
+                        .cursor_in_from(&tree, &[])?
+                        .next()
+                        .transpose()?
+                        .map(|(nk, _)| nk)
+                        .unwrap_or_default();
+                }
+                self.dirty = true;
             }
         }
         Ok(())
