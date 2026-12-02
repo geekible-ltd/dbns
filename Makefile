@@ -45,12 +45,14 @@ build: ui/node_modules ## Build server + UI
 
 dev: ui/node_modules ## Run server + UI dev server together (Ctrl-C stops both)
 	$(CARGO) build -p ndb-server
-	@trap 'kill $$(jobs -p) 2>/dev/null' INT TERM; \
+	@set -m; \
 	  echo "ndb-server: REST http://localhost:8080/api/v1  gRPC :9090"; \
 	  echo "ui:         http://localhost:5173"; \
-	  ./target/debug/ndb-server --config $(CONFIG) & \
-	  (cd ui && $(NPM) run dev) & \
-	  wait
+	  ./target/debug/ndb-server --config $(CONFIG) & SRV=$$!; \
+	  (cd ui && $(NPM) run dev) & UI=$$!; \
+	  trap 'kill -TERM -- -$$SRV -$$UI 2>/dev/null; sleep 1; \
+	        kill -KILL -- -$$SRV -$$UI 2>/dev/null' INT TERM EXIT; \
+	  wait $$SRV $$UI
 
 server: ## Run ndb-server only
 	$(CARGO) run -p ndb-server -- --config $(CONFIG)
