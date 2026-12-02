@@ -9,10 +9,11 @@ Two surfaces, in `benchmarks/ndb-bench` (a workspace member):
 ## Criterion harnesses
 
 ```sh
-cargo bench -p ndb-bench                  # everything
-cargo bench -p ndb-bench --bench storage  # btree / WAL / doc codec
-cargo bench -p ndb-bench --bench engine   # insert, pk get, index lookup, update
-cargo bench -p ndb-bench --bench search   # text, vector, backfill throughput
+cargo bench -p ndb-bench                     # everything
+cargo bench -p ndb-bench --bench storage     # btree / WAL / doc codec
+cargo bench -p ndb-bench --bench engine      # insert, pk get, index lookup, update
+cargo bench -p ndb-bench --bench search      # text, vector, backfill throughput
+cargo bench -p ndb-bench --bench workloads   # the 10-workload §23 matrix
 ```
 
 | Harness | Benchmarks |
@@ -20,6 +21,7 @@ cargo bench -p ndb-bench --bench search   # text, vector, backfill throughput
 | `storage` | `btree/insert_seq`, `get_hit_10k`, `scan_10k`; `wal/append_page_update_4k`, `append_commit`; `doc_codec` encode/decode at ~1 KB and ~10 KB docs (§23.1 average) |
 | `engine` | `insert_one_txn`, `pk_get_warm/{1k,10k}`, `index_lookup/{1k,10k}`, `update_one_txn/{1k,10k}` — each op a full transaction (commit + WAL included) |
 | `search` | `match_query_top10`, `rare_term_top10` over 5k docs; `hnsw_k10_ef64` over 2k×64-dim vectors; `backfill/secondary_build/{1k,10k}` online-build throughput |
+| `workloads` | `w/01..09` — the workload matrix below over a 5k-doc collection (secondary/text/vector/composite indexes, 32-dim `emb`). Workload 10 lives in the driver — it needs real concurrency |
 
 Fixtures live in `ndb-bench/src/lib.rs` (`mem_engine`, `bench_doc`,
 `bootstrap`) — shared so every harness measures the same document mix.
@@ -29,8 +31,10 @@ Fixtures live in `ndb-bench/src/lib.rs` (`mem_engine`, `bench_doc`,
 ```sh
 cargo build --release -p ndb-bench
 
-# Load — creates app.bench.docs collection, bulk-inserts, then creates
-# the secondary + text indexes the workloads need and waits for ready.
+# Load — creates app.bench.docs collection, bulk-inserts docs with
+# scalar fields of varying cardinality + text body + 32-dim `emb`, then
+# creates every index the workloads need (by_age, by_city, by_age_city
+# secondary; body_txt text; emb_idx vector) and waits for ready.
 ndb-bench load --url http://node:7700 --docs 100000 --batch 500 --doc-size 10000
 
 # Run — reports P50/P95/P99 + throughput + error count.
@@ -38,6 +42,34 @@ ndb-bench run --url http://node:7700 --workload pk    --max-id 100000 --concurre
 ndb-bench run --url http://node:7700 --workload find  --max-id 100000 --concurrency 16 --duration 30
 ndb-bench run --url http://node:7700 --workload search --max-id 100000 --concurrency 8 --duration 30
 ndb-bench run --url http://node:7700 --workload mixed --max-id 100000 --concurrency 16 --duration 30
+```
+
+### Workload matrix
+
+The `--workload` names map 1:1 onto the §23 measurement set (and the
+`w/0N` criterion benches):
+
+| # | `--workload` | Measures |
+|---|---|---|
+| 1 | `pk` | Exact document lookups |
+| 2 | `find` | Single-field filters (indexed equality) |
+| 3 | `filter-multi` | Multiple-field filters (`age` + `city`) |
+| 4 | `search` | Full-text searches (BM25 match, top-10) |
+| 5 | `fuzzy` | Fuzzy searches (maxEdits 2, 50 expansions) |
+| 6 | `bm25` | BM25 ranking — multi-term scoring, top-50 |
+| 7 | `vector` | Vector similarity (HNSW k=10, ef=64) |
+| 8 | `hybrid` | Combined text + vector (RRF) |
+| 9 | `large` | Large result sets (low-card filter, limit 2000) |
+| 10 | `--writers N` / `--index-build` | Concurrent searches under write load / during index builds |
+
+```sh
+# 10. Searches under write load — N background writer tasks issue
+# PATCH updates (90%) + inserts (10%); read latencies still measured.
+ndb-bench run --workload search --writers 4 --concurrency 8 --duration 60
+
+# Concurrent index builds — kicks off a scratch secondary index whose
+# chunked backfill runs during the measurement window (dropped at end).
+ndb-bench run --workload mixed --index-build --concurrency 8 --duration 60
 ```
 
 ### Dataset validation (`validate`)
@@ -98,6 +130,20 @@ From initial harness runs — *indicative only, not validated targets*:
 - `search_text` @5k docs: ~1.5 ms; `hnsw` @2k×64d: ~0.5 ms
 - `load` bulk ingest: ~700 docs/s debug build @3k×1KB docs
 - `search` over REST @8 clients: ~30 ms P50
+
+`w/` harness @5k docs (in-process, debug):
+
+- `01_exact_lookup` ~7 µs · `02_filter_single` ~4.1 ms ·
+  `03a_filter_multi_find` ~4.9 ms · `03b_composite` ~0.7 ms ·
+  `04_text_match` ~1.5 ms · `05_fuzzy` ~3.7 ms · `06_bm25` ~1.8 ms ·
+  `07_vector` ~0.11 ms · `08_hybrid` ~1.7 ms · `09_large_result` ~7.4 ms
+
+Driver over REST @3k docs, 4 clients (wire time incl.):
+
+- `filter-multi` ~7.6 ms · `fuzzy` ~20.7 ms · `bm25` ~14.8 ms ·
+  `vector` ~0.34 ms · `hybrid` ~10.2 ms · `large` ~61.7 ms P50
+- `search` + `--writers 4`: P50 ~18 ms (P99 ~55 ms) — reads degrade
+  predictably under the single-writer commit serialisation
 
 ## Interpreting write-path numbers
 

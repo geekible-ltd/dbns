@@ -66,12 +66,24 @@ struct LoadArgs {
 
 #[derive(Clone, Debug, ValueEnum)]
 enum Workload {
-    /// Primary-key GETs — §23.2 target P95 <5 ms.
+    /// 1. Exact document lookups (pk GET) — §23.2 target P95 <5 ms.
     Pk,
-    /// Indexed equality find — §23.2 target P95 <10 ms.
+    /// 2. Single-field filter (indexed equality find) — target P95 <10 ms.
     Find,
-    /// Full-text search — §23.2 target P95 <50 ms.
+    /// 3. Multiple-field filter (index + residual predicates).
+    FilterMulti,
+    /// 4. Full-text search (BM25 match, top-K 10) — target P95 <50 ms.
     Search,
+    /// 5. Fuzzy search — bounded Levenshtein expansion.
+    Fuzzy,
+    /// 6. BM25 ranking — multi-term weighted scoring, top-K 50.
+    Bm25,
+    /// 7. Vector similarity — HNSW k-NN, k=10.
+    Vector,
+    /// 8. Hybrid — text + vector legs fused with RRF.
+    Hybrid,
+    /// 9. Large result sets — low-cardinality filter, limit 2000.
+    Large,
     /// Mixed: 80% pk, 15% find, 5% search.
     Mixed,
 }
@@ -116,6 +128,15 @@ struct RunArgs {
     /// Field to equality-match for find workload.
     #[arg(long, default_value = "age")]
     field: String,
+    /// 10. Concurrent writers — N tasks issuing PATCH updates +
+    ///     occasional inserts while readers run (§23: search
+    ///     performance measured under concurrent write load).
+    #[arg(long, default_value = "0")]
+    writers: usize,
+    /// Build a scratch secondary index during the run — §23's "search
+    /// measured during concurrent indexing". Dropped at run end.
+    #[arg(long)]
+    index_build: bool,
 }
 
 fn api(common: &Common) -> String {
@@ -153,12 +174,17 @@ fn bench_doc(i: u64, doc_size: usize) -> serde_json::Value {
         w = w.wrapping_mul(31).wrapping_add(7);
     }
     body.truncate(doc_size);
+    // Deterministic 32-dim embedding — vector/hybrid workloads need it.
+    let emb: Vec<f32> = (0..32)
+        .map(|j| ((i.wrapping_mul(j as u64 + 1)) % 997) as f32 / 997.0)
+        .collect();
     json!({
         "name": format!("user{i}"),
         "age": 18 + (i % 80),
         "email": format!("user{i}@example.com"),
         "city": city,
         "body": body,
+        "emb": emb,
     })
 }
 
@@ -214,12 +240,15 @@ async fn load(a: &LoadArgs) -> reqwest::Result<()> {
     // Indexes the `run` workloads need: `find` uses a secondary index on
     // the match field, `search` needs a text index on `body`. Both are
     // online builds (§8.1) — poll status until ready.
-    for (name, kind) in [("by_age", "secondary"), ("body_txt", "text")] {
-        let body = if kind == "secondary" {
-            json!({"name": name, "kind": "secondary", "fields": ["age"]})
-        } else {
-            json!({"name": name, "kind": "text", "fields": [{"field": "body"}]})
-        };
+    const INDEXES: [&str; 5] = ["by_age", "by_city", "by_age_city", "body_txt", "emb_idx"];
+    for body in [
+        json!({"name": "by_age", "kind": "secondary", "fields": ["age"]}),
+        json!({"name": "by_city", "kind": "secondary", "fields": ["city"]}),
+        json!({"name": "by_age_city", "kind": "secondary", "fields": ["age", "city"]}),
+        json!({"name": "body_txt", "kind": "text", "fields": [{"field": "body"}]}),
+        json!({"name": "emb_idx", "kind": "vector", "field": "emb", "dims": 32, "metric": "cosine"}),
+    ] {
+        let name = body["name"].as_str().unwrap_or_default().to_string();
         let r = http
             .post(format!("{coll}/indexes"))
             .json(&body)
@@ -230,7 +259,7 @@ async fn load(a: &LoadArgs) -> reqwest::Result<()> {
         }
     }
     let deadline = Instant::now() + Duration::from_secs(600);
-    for name in ["by_age", "body_txt"] {
+    for name in INDEXES {
         loop {
             let r = http
                 .get(format!("{coll}/indexes/{name}"))
@@ -257,37 +286,87 @@ async fn load(a: &LoadArgs) -> reqwest::Result<()> {
     Ok(())
 }
 
+/// Deterministic 32-dim query vector for vector/hybrid workloads —
+/// matches the `emb` field written by `load`.
+fn qvec(seed: u64) -> Vec<f32> {
+    (0..32)
+        .map(|j| ((seed.wrapping_mul(j as u64 + 3)) % 991) as f32 / 991.0)
+        .collect()
+}
+
+const CITIES: [&str; 5] = ["london", "paris", "tokyo", "berlin", "sydney"];
+
+/// Build the request for one operation — resolves `Mixed` to a concrete
+/// workload by sequence position (80% pk / 15% find / 5% search).
+fn request_for(http: &reqwest::Client, a: &RunArgs, seq: u64) -> reqwest::RequestBuilder {
+    let base = api(&a.common);
+    let coll = format!("{}/collections/{}/{}", base, a.common.db, a.common.coll);
+    let id = seq.wrapping_mul(2654435761) % a.max_id + 1;
+    let w = match a.workload {
+        Workload::Mixed => match seq % 20 {
+            0..=15 => Workload::Pk,
+            16..=18 => Workload::Find,
+            _ => Workload::Search,
+        },
+        ref w => w.clone(),
+    };
+    match w {
+        // 1. exact document lookup
+        Workload::Pk | Workload::Mixed => http.get(format!("{coll}/documents/{id}")),
+        // 2. single-field filter
+        Workload::Find => http
+            .post(format!("{coll}/query"))
+            .json(&json!({"filter": {a.field.clone(): 18 + (seq % 80)}})),
+        // 3. multiple-field filter
+        Workload::FilterMulti => http.post(format!("{coll}/query")).json(&json!({
+            "filter": {
+                "age": 18 + (seq % 80),
+                "city": CITIES[(seq % 5) as usize],
+            }
+        })),
+        // 4. full-text match
+        Workload::Search => http
+            .post(format!("{coll}/search"))
+            .json(&json!({"query": a.query, "kind": "match", "topK": 10})),
+        // 5. fuzzy — bounded Levenshtein expansion
+        Workload::Fuzzy => http.post(format!("{coll}/search")).json(&json!({
+            "query": "quik", "kind": "fuzzy", "field": "body",
+            "maxEdits": 2, "maxExpansions": 50, "topK": 10,
+        })),
+        // 6. BM25 ranking — multi-term scoring, deeper top-K
+        Workload::Bm25 => http.post(format!("{coll}/search")).json(&json!({
+            "query": "quick brown fox lazy dog amet",
+            "kind": "match", "topK": 50,
+        })),
+        // 7. vector similarity
+        Workload::Vector => http.post(format!("{coll}/vector-search")).json(&json!({
+            "vector": qvec(seq), "k": 10, "ef": 64,
+        })),
+        // 8. hybrid text + vector
+        Workload::Hybrid => http.post(format!("{coll}/hybrid-search")).json(&json!({
+            "limit": 10,
+            "text": {"index": "body_txt", "query": a.query},
+            "vector": {"index": "emb_idx", "vector": qvec(seq), "ef": 64},
+        })),
+        // 9. large result set — low-cardinality filter, big materialisation
+        Workload::Large => http.post(format!("{coll}/query")).json(&json!({
+            "filter": {"city": CITIES[(seq % 5) as usize]}, "limit": 2000,
+        })),
+    }
+}
+
 /// One operation against the REST surface. Returns the observed latency.
 async fn one_op(
     http: &reqwest::Client,
     a: &RunArgs,
     seq: u64,
 ) -> Result<Duration, String> {
-    let base = api(&a.common);
-    let coll = format!("{}/collections/{}/{}", base, a.common.db, a.common.coll);
-    // Cheap deterministic spread across the id space.
-    let id = seq.wrapping_mul(2654435761) % a.max_id + 1;
     let t0 = Instant::now();
-    let r = match a.workload {
-        Workload::Pk | Workload::Mixed if matches!(a.workload, Workload::Pk) || seq % 20 < 16 => {
-            http.get(format!("{coll}/documents/{id}")).send().await
-        }
-        Workload::Find | Workload::Mixed if matches!(a.workload, Workload::Find) || seq % 20 < 19 => {
-            http.post(format!("{coll}/query"))
-                .json(&json!({"filter": {a.field.clone(): 18 + (seq % 80)}}))
-                .send()
-                .await
-        }
-        _ => {
-            http.post(format!("{coll}/search"))
-                .json(&json!({"query": a.query, "top_k": 10}))
-                .send()
-                .await
-        }
-    }
-    .map_err(|e| e.to_string())?;
+    let r = request_for(http, a, seq).send().await.map_err(|e| e.to_string())?;
     let el = t0.elapsed();
-    if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND && matches!(a.workload, Workload::Pk) {
+    if r.status().is_success()
+        || r.status() == reqwest::StatusCode::NOT_FOUND && matches!(a.workload, Workload::Pk | Workload::Mixed)
+    {
         Ok(el)
     } else {
         Err(format!("{} {}", r.status(), r.text().await.unwrap_or_default()))
@@ -302,10 +381,68 @@ fn percentile(sorted: &[u64], p: f64) -> f64 {
     sorted[i] as f64 / 1000.0 // µs → ms
 }
 
+/// Write-loop body for `run --writers` — 90% PATCH updates on existing
+/// docs, 10% inserts. Returns (ops, errors) so the report can separate
+/// writer traffic from measured read latency.
+async fn writer_loop(
+    http: &reqwest::Client,
+    a: &RunArgs,
+    deadline: Instant,
+    mut seq: u64,
+) -> (u64, u64) {
+    let base = api(&a.common);
+    let coll = format!("{}/collections/{}/{}", base, a.common.db, a.common.coll);
+    let (mut ops, mut errs) = (0u64, 0u64);
+    while Instant::now() < deadline {
+        seq += 1;
+        let r = if seq.is_multiple_of(10) {
+            http.post(format!("{coll}/documents"))
+                .json(&bench_doc(a.max_id * 10 + seq, 0))
+                .send()
+                .await
+        } else {
+            let id = seq.wrapping_mul(2654435761) % a.max_id + 1;
+            http.patch(format!("{coll}/documents/{id}"))
+                .json(&json!({"body": format!("writer{seq} updated body quick brown fox")}))
+                .send()
+                .await
+        };
+        match r {
+            Ok(resp) if resp.status().is_success() => ops += 1,
+            _ => errs += 1,
+        }
+    }
+    (ops, errs)
+}
+
 async fn run(a: &RunArgs) -> reqwest::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(a.duration);
     let errors = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::new();
+    let mut writer_handles = Vec::new();
+
+    // 10. Concurrent writers — background PATCH/insert traffic while
+    // the readers below measure latency under load.
+    for w in 0..a.writers {
+        let http = client(&a.common)?;
+        let a = a.clone_for_worker();
+        writer_handles.push(tokio::spawn(async move {
+            writer_loop(&http, &a, deadline, w as u64).await
+        }));
+    }
+
+    // §23 "search during concurrent indexing": kick off a scratch index
+    // build; the 2s driver tick starts the chunked backfill mid-run.
+    if a.index_build {
+        let http = client(&a.common)?;
+        let base = api(&a.common);
+        let coll = format!("{}/collections/{}/{}", base, a.common.db, a.common.coll);
+        let _ = http
+            .post(format!("{coll}/indexes"))
+            .json(&json!({"name": "bench_scratch_idx", "kind": "secondary", "fields": ["email"]}))
+            .send()
+            .await;
+    }
 
     for w in 0..a.concurrency {
         let http = client(&a.common)?;
@@ -331,6 +468,23 @@ async fn run(a: &RunArgs) -> reqwest::Result<()> {
     for h in handles {
         all.extend(h.await.unwrap_or_default());
     }
+    let mut w_ops = (0u64, 0u64);
+    for h in writer_handles {
+        let (ops, errs) = h.await.unwrap_or_default();
+        w_ops.0 += ops;
+        w_ops.1 += errs;
+    }
+    // Drop the scratch build index — the run is over and leaving it
+    // would skew later runs' storage/perf.
+    if a.index_build {
+        let http = client(&a.common)?;
+        let base = api(&a.common);
+        let coll = format!("{}/collections/{}/{}", base, a.common.db, a.common.coll);
+        let _ = http
+            .delete(format!("{coll}/indexes/bench_scratch_idx"))
+            .send()
+            .await;
+    }
     all.sort_unstable();
     let errs = errors.load(Ordering::Relaxed);
     let total = all.len() as u64 + errs;
@@ -338,6 +492,15 @@ async fn run(a: &RunArgs) -> reqwest::Result<()> {
 
     println!("workload   : {:?}", a.workload);
     println!("concurrency: {}", a.concurrency);
+    if a.writers > 0 {
+        println!(
+            "writers    : {} ({} ops, {} errors during the run)",
+            a.writers, w_ops.0, w_ops.1
+        );
+    }
+    if a.index_build {
+        println!("index build: bench_scratch_idx (concurrent)");
+    }
     println!("duration   : {}s", a.duration);
     println!("ops        : {total} ({} ok, {errs} errors)", all.len());
     println!("throughput : {thr:.0} ops/s");
@@ -370,6 +533,8 @@ impl RunArgs {
             duration: self.duration,
             query: self.query.clone(),
             field: self.field.clone(),
+            writers: self.writers,
+            index_build: self.index_build,
         }
     }
 }

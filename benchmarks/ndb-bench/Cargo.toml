@@ -16,6 +16,9 @@ ndb-transaction = { path = "../../crates/ndb-transaction" }
 ndb-wal = { path = "../../crates/ndb-wal" }
 ndb-analyzer = { path = "../../crates/ndb-analyzer" }
 ndb-hnsw = { path = "../../crates/ndb-hnsw" }
+ndb-hybrid = { path = "../../crates/ndb-hybrid" }
+ndb-aggregation = { path = "../../crates/ndb-aggregation" }
+ndb-query-executor = { path = "../../crates/ndb-query-executor" }
 criterion = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
@@ -33,6 +36,10 @@ harness = false
 
 [[bench]]
 name = "search"
+harness = false
+
+[[bench]]
+name = "workloads"
 harness = false
 
 [[bin]]

@@ -504,8 +504,13 @@ impl<P: PageIo> Collection<P> {
         if done {
             self.meta.building.retain(|b| b.name != name);
             self.dirty = true;
-            self.auto_save(txn)?;
         }
+        // Persist every chunk — not just the last. The driver reopens the
+        // collection per chunk txn; index tree roots move as the backfill
+        // splits pages, and without a synced root the next chunk reopens a
+        // stale mid-tree root (same failure class as the reopen bug
+        // `sync_roots` fixes in `auto_save`). Also covers crash-resume.
+        self.auto_save(txn)?;
         Ok(BackfillOutcome {
             scanned: n as u64,
             last_id,

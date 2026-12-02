@@ -313,3 +313,67 @@ fn drop_during_build_cancels_cleanly() {
     let c = engine.collection(&txn, "app", "docs").unwrap().unwrap();
     assert!(!c.meta().is_building("by_age"));
 }
+
+/// Regression: chunked backfill commits one txn per chunk and the driver
+/// reopens the collection each time. Index tree roots move as the backfill
+/// splits pages — without per-chunk `auto_save`, the next chunk reopens a
+/// stale mid-tree root and later entries become unreachable (the same
+/// stale-root class as multi_leaf_reopen, but across chunk txns).
+#[test]
+fn chunked_build_survives_root_splits() {
+    let (engine, _t) = create_engine();
+    // ~300 vector docs: VD records are fat (dims * f32) so the HNSW tree's
+    // root splits well inside the first pass.
+    const N: usize = 300;
+    {
+        let mut txn = engine.txns().begin_write().unwrap();
+        engine
+            .create_collection(&mut txn, "app", "docs", Schema::new())
+            .unwrap();
+        let mut c = engine.collection(&txn, "app", "docs").unwrap().unwrap();
+        for i in 0..N {
+            let v: Vec<f32> = (0..32)
+                .map(|j| ((i * (j + 1)) % 997) as f32 / 997.0)
+                .collect();
+            c.insert(
+                &mut txn,
+                doc(&[
+                    ("age", Value::UInt(i as u64)),
+                    ("vec", Value::Vector(v)),
+                ]),
+            )
+            .unwrap();
+        }
+        c.register_index(&mut txn, "by_age", &["age".into()], false, false)
+            .unwrap();
+        c.register_vector_index(
+            &mut txn,
+            "vec",
+            "vec",
+            ndb_hnsw::HnswConfig {
+                dims: 32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+
+    // Small chunks → many reopen boundaries across mid-build root splits.
+    engine.drive_index_builds(32).unwrap();
+
+    let txn = engine.txns().begin().unwrap();
+    let c = engine.collection(&txn, "app", "docs").unwrap().unwrap();
+    assert!(!c.meta().is_building("by_age") && !c.meta().is_building("vec"));
+    // Every doc reachable through both indexes.
+    for i in 0..N {
+        assert_eq!(age_hits(&engine, i as u64), vec![i as u64 + 1]);
+    }
+    let vq: Vec<f32> = (0..32)
+        .map(|j| ((5 * (j + 1)) % 997) as f32 / 997.0)
+        .collect();
+    let hits = c.search_vector(&txn, "vec", &vq, 5, 64).unwrap();
+    // The exact stored vector must rank in the top-5 — it can't if the
+    // backfill reopened a stale root and lost subtrees mid-build.
+    assert!(hits.iter().any(|h| h.doc_id.get() == 6)); // i=5 → id 6
+}

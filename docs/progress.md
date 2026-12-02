@@ -669,6 +669,37 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       compression/segment caps worth revisiting before the 10M+
       runs).
 
+### Post-Phase-11 — workload-matrix benchmarks + stale-root fix #2
+- [x] **10-workload §23 benchmark matrix**: new Criterion harness
+      `benches/workloads.rs` — `w/01..09` over a 5k-doc collection
+      with the full field mix (scalar high/low-card fields, text
+      body, 32-dim `emb`) and every index (by_age, by_city,
+      by_age_city composite, body_txt, emb_idx): exact pk lookup,
+      single-/multi-field filters (planner + covered composite),
+      text match, fuzzy (maxEdits=2/50 expansions), BM25
+      multi-term top-50, vector k-NN, hybrid RRF, large result
+      sets. Workload 10 (concurrent searches under write load /
+      concurrent indexing) lives in the driver where real
+      concurrency exists: `ndb-bench run --writers N` spawns
+      PATCH/insert writer tasks alongside the read measurement,
+      and `--index-build` starts a scratch secondary index whose
+      chunked backfill runs mid-measurement (dropped at end).
+      `run` gains workload variants `filter-multi`, `fuzzy`,
+      `bm25`, `vector`, `hybrid`, `large`; `load` now writes an
+      `emb` field per doc and creates all five indexes.
+      **Third stale-root bug caught and fixed**: `backfill_index_chunk`
+      only `auto_save`d when the chunk finished the build — index
+      tree roots split mid-build but the persisted `meta.root`
+      stayed stale, so the next chunk txn reopened a mid-tree
+      root and reads missed whole subtrees
+      (`"hnsw: missing vector N"` at ~600+ vector docs). Also
+      affected secondary/text builds and crash-resume.
+      `auto_save` now runs at every chunk commit — sync_roots
+      marks dirty only on actual root moves, so unchanged chunks
+      stay free. Regression:
+      `ndb-index/tests/online_build.rs::chunked_build_survives_root_splits`
+      (red-verified: same `missing vector` error without the fix).
+
 ## ADRs written (spec §28)
 - [x] ADR-001 Rust language
 - [x] ADR-002 Cargo workspace
