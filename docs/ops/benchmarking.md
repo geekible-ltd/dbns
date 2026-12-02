@@ -40,6 +40,32 @@ ndb-bench run --url http://node:7700 --workload search --max-id 100000 --concurr
 ndb-bench run --url http://node:7700 --workload mixed --max-id 100000 --concurrency 16 --duration 30
 ```
 
+### Dataset validation (`validate`)
+
+After `load`, prove the dataset is intact — the §23.1 large-dataset
+testing loop:
+
+```sh
+ndb-bench validate --url http://node:7700 --max-id 100000 [--stride 10]
+```
+
+- Fetches documents concurrently and compares `name`/`age`/`email`/
+  `city` against the deterministic `load` generator (doc id `j` ↔
+  `bench_doc(j-1)`) — content corruption, missing docs and wrong
+  payloads all count as mismatches.
+- `--stride N` checks every Nth doc — full sweeps get slow past ~100k.
+- `--indexes a,b` also hits each index's `/validate` endpoint for
+  structural index checks.
+- Exit code 1 + first mismatch printed on failure — wire into a CI or
+  pre-flight check.
+
+The engine-level companion is
+`crates/ndb-index/tests/large_scale.rs` — always-on validation over a
+real `StorageFile` (multi-leaf reopen, index↔pk consistency across
+cardinalities, delete sweep, checkpoint + WAL recovery). Default 6k
+docs; `NDB_SCALE_N=1000000` runs the full §23.1 shape (use a release
+build — the WAL is write-heavy at scale).
+
 - `--token <bearer>` for auth-enabled servers.
 - `--max-id` bounds the pk range — ids are server-assigned sequentially
   from 1; verify the loaded range before `run` (a stray miss counts as

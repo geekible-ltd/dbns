@@ -23,3 +23,4 @@ ndb-hybrid = { path = "../ndb-hybrid" }
 
 [dev-dependencies]
 tempfile.workspace = true
+ndb-storage = { path = "../ndb-storage" }

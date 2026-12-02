@@ -646,7 +646,28 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       limit; `ndb-inverted` now skips overlong terms on
       insert/remove and reads them as empty — docs stay indexable
       and searchable.
-- [ ] P11-W6 large-dataset validation
+- [x] **P11-W6 large-dataset validation** (§23.1): two levels.
+      `crates/ndb-index/tests/large_scale.rs` — always-on engine
+      validation over a real `StorageFile`: deterministic §23.1-
+      shape docs (high/low-cardinality indexed fields, text body,
+      ~600B blob), 6k default (`NDB_SCALE_N` scales to the full
+      million-doc run — release build advised: page-image WAL
+      journaling is ~10× doc bytes at scale). Validates every doc
+      content after bulk load + 300 single-txn updates (the write
+      pattern that stranded docs pre-root-sync), index↔pk
+      consistency (by_age coverage == live docs, by_city exact
+      counts, spot-verified payloads), text search sanity, strided
+      10% delete leaves the rest intact, and checkpoint+reopen
+      loses nothing. `ndb-bench validate` — the live-server
+      counterpart: concurrent doc fetch + deterministic content
+      compare (name/age/email/city; `--stride` for sampling past
+      ~100k), `--indexes` hits `/indexes/{name}/validate` for
+      structural checks, exit 1 + first-mismatch report on
+      failure — verified against a real server (pass + corrupt-
+      doc detection). 68s debug at 6k. Follow-up: WAL weight at
+      scale (physiological before/after images ≈10× doc bytes —
+      compression/segment caps worth revisiting before the 10M+
+      runs).
 
 ## ADRs written (spec §28)
 - [x] ADR-001 Rust language

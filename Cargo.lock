@@ -1812,6 +1812,7 @@ dependencies = [
  "ndb-hybrid",
  "ndb-inverted",
  "ndb-page",
+ "ndb-storage",
  "ndb-tokenizer",
  "ndb-transaction",
  "ndb-vector",

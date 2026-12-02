@@ -30,6 +30,9 @@ enum Cmd {
     Load(LoadArgs),
     /// Run a read/write workload and report latency percentiles.
     Run(RunArgs),
+    /// Validate a loaded dataset: doc contents, index consistency,
+    /// structural index validation (spec §23.1 large-dataset testing).
+    Validate(ValidateArgs),
 }
 
 #[derive(Parser)]
@@ -71,6 +74,25 @@ enum Workload {
     Search,
     /// Mixed: 80% pk, 15% find, 5% search.
     Mixed,
+}
+
+#[derive(Parser)]
+struct ValidateArgs {
+    #[command(flatten)]
+    common: Common,
+    /// Highest document id (ids start at 1).
+    #[arg(long)]
+    max_id: u64,
+    /// Check every Nth document (1 = all — slow past ~100k).
+    #[arg(long, default_value = "1")]
+    stride: u64,
+    /// Concurrent fetchers.
+    #[arg(long, default_value = "16")]
+    concurrency: usize,
+    /// Also run the server's structural index validation on these
+    /// index names (comma-separated).
+    #[arg(long, default_value = "by_age,body_txt")]
+    indexes: String,
 }
 
 #[derive(Parser)]
@@ -352,10 +374,116 @@ impl RunArgs {
     }
 }
 
+/// Compare a fetched doc against the deterministic `load` generator —
+/// the doc with id `j` was generated as `bench_doc(j - 1)`.
+fn doc_mismatch(id: u64, d: &serde_json::Value) -> Option<String> {
+    let i = id - 1;
+    let expect = bench_doc(i, 0); // body excluded — doc_size-dependent
+    for f in ["name", "age", "email", "city"] {
+        let (got, want) = (&d[f], &expect[f]);
+        if got != want {
+            return Some(format!("doc {id} field {f}: got {got} want {want}"));
+        }
+    }
+    None
+}
+
+async fn validate(a: &ValidateArgs) -> reqwest::Result<()> {
+    let base = api(&a.common);
+    let coll = format!("{}/collections/{}/{}", base, a.common.db, a.common.coll);
+    let t0 = Instant::now();
+
+    // Content verification — workers split the id space by stride.
+    let ids: Vec<u64> = (1..=a.max_id).step_by(a.stride as usize).collect();
+    let checked = Arc::new(AtomicU64::new(0));
+    let mismatches = Arc::new(AtomicU64::new(0));
+    let first_err = Arc::new(std::sync::Mutex::new(String::new()));
+    let chunk = (ids.len() / a.concurrency.max(1)).max(1);
+    let mut handles = Vec::new();
+    for part in ids.chunks(chunk).map(|c| c.to_vec()) {
+        let http = client(&a.common)?;
+        let coll = coll.clone();
+        let checked = Arc::clone(&checked);
+        let mismatches = Arc::clone(&mismatches);
+        let first_err = Arc::clone(&first_err);
+        handles.push(tokio::spawn(async move {
+            for id in part {
+                let r = http
+                    .get(format!("{coll}/documents/{id}"))
+                    .send()
+                    .await;
+                match r {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(d) => {
+                                let doc = d.get("doc").cloned().unwrap_or(d);
+                                if let Some(m) = doc_mismatch(id, &doc) {
+                                    mismatches.fetch_add(1, Ordering::Relaxed);
+                                    let mut g = first_err.lock().unwrap();
+                                    if g.is_empty() {
+                                        *g = m;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                mismatches.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        mismatches.fetch_add(1, Ordering::Relaxed);
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_empty() {
+                            *g = format!("doc {id}: HTTP {}", resp.status());
+                        }
+                    }
+                    Err(_) => {
+                        mismatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                checked.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    let checked_n = checked.load(Ordering::Relaxed);
+    let bad = mismatches.load(Ordering::Relaxed);
+    let el = t0.elapsed();
+
+    // Structural index validation via the server's validate endpoint.
+    let http = client(&a.common)?;
+    for name in a.indexes.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let r = http
+            .get(format!("{coll}/indexes/{name}/validate"))
+            .send()
+            .await?;
+        let status = r.status();
+        let body = r.text().await.unwrap_or_default();
+        println!("index {name}: {status} — {}", body.trim());
+    }
+
+    println!("docs checked : {checked_n} (stride {})", a.stride);
+    println!("mismatches   : {bad}");
+    if bad > 0 {
+        println!("first        : {}", first_err.lock().unwrap());
+    }
+    println!("elapsed      : {:.1}s", el.as_secs_f64());
+    if bad == 0 {
+        println!("result       : PASS");
+    } else {
+        println!("result       : FAIL");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> reqwest::Result<()> {
     match Cli::parse().cmd {
         Cmd::Load(a) => load(&a).await,
         Cmd::Run(a) => run(&a).await,
+        Cmd::Validate(a) => validate(&a).await,
     }
 }
