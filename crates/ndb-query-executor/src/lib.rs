@@ -299,13 +299,16 @@ pub fn execute_find<P: PageIo>(
     let mut scanned = 0u64;
     let mut bytes = 0u64;
 
-    // ── 1. Candidate (id → score?) stream from the access path ──
-    let mut scored: Vec<(u64, Option<f64>)> = match &plan.access {
-        AccessPath::PkLookup { id } => vec![(*id, None)],
+    // ── 1. Candidate (id → score, doc?) stream from the access path ──
+    // Access paths that already read documents pass them through — a
+    // second pk fetch per candidate was the dominant cost on scans and
+    // vector hits (Phase 12 perf).
+    let mut scored: Vec<(u64, Option<f64>, Option<Document>)> = match &plan.access {
+        AccessPath::PkLookup { id } => vec![(*id, None, None)],
         AccessPath::FullScan => coll
             .scan(txn)?
             .into_iter()
-            .map(|(id, _)| (id.get(), None))
+            .map(|(id, doc)| (id.get(), None, Some(doc)))
             .collect(),
         AccessPath::IndexScan { index, ranges } => {
             let mut seen = std::collections::BTreeSet::new();
@@ -317,7 +320,7 @@ pub fn execute_find<P: PageIo>(
                     coll.lookup_ordered_range(txn, index, &lo_k, hi_k.as_deref(), *inc)?
                 {
                     if seen.insert(id.get()) {
-                        ids.push((id.get(), None));
+                        ids.push((id.get(), None, None));
                     }
                 }
             }
@@ -338,7 +341,7 @@ pub fn execute_find<P: PageIo>(
                 } => coll.search_fuzzy(txn, index, field, term, *max_edits, *max_expansions, k)?,
             };
             hits.into_iter()
-                .map(|h| (h.doc_id.get(), Some(h.score)))
+                .map(|h| (h.doc_id.get(), Some(h.score), None))
                 .collect()
         }
         AccessPath::VectorSearch {
@@ -357,21 +360,42 @@ pub fn execute_find<P: PageIo>(
                 fetch.saturating_mul(4).max(16)
             };
             let hits = coll.search_vector(txn, index, vector, fetch, ef_n)?;
-            // search_vector already materializes docs — reuse to avoid a
-            // second pk read; keep the scored-id stream contract.
+            // search_vector already materializes docs — reuse them so a
+            // vector hit costs zero extra pk reads.
             hits.into_iter()
-                .map(|h| (h.doc_id.get(), Some(h.score)))
+                .map(|h| (h.doc_id.get(), Some(h.score), Some(h.doc)))
                 .collect()
         }
     };
     limits.check(0, 0, start)?;
 
-    // ── 2. Fetch docs + residual filter ──
+    // ── 2. Fetch missing docs + residual filter ──
+    // One sorted-id merge walk over the pk leaves for everything the
+    // access path didn't already carry.
+    {
+        let want: Vec<ndb_common::ids::DocumentId> = scored
+            .iter()
+            .filter(|(_, _, d)| d.is_none())
+            .map(|(id, _, _)| ndb_common::ids::DocumentId::new(*id))
+            .collect();
+        if !want.is_empty() {
+            let mut fetched: std::collections::HashMap<u64, Document> = coll
+                .get_many(txn, &want)?
+                .into_iter()
+                .map(|(id, d)| (id.get(), d))
+                .collect();
+            for (id, _, slot) in scored.iter_mut() {
+                if slot.is_none() {
+                    *slot = fetched.remove(id);
+                }
+            }
+        }
+    }
     let mut docs: Vec<(Document, Option<f64>)> = Vec::new();
-    for (id, score) in scored.drain(..) {
+    for (_id, score, doc) in scored.drain(..) {
         scanned += 1;
         limits.check(scanned, bytes, start)?;
-        if let Some(doc) = coll.get(txn, ndb_common::ids::DocumentId::new(id))? {
+        if let Some(doc) = doc {
             if let Some(f) = &plan.residual
                 && !eval(f, &doc)?
             {
@@ -382,15 +406,16 @@ pub fn execute_find<P: PageIo>(
         }
     }
 
-    // ── 3. Sort (top-K bounded when a limit exists — §13) ──
+    // ── 3. Sort (bounded top-K when a limit exists — §13) ──
     if !plan.sort.is_empty() {
         if let Some(k) = plan.limit {
             let k = (k + plan.skip) as usize;
-            docs.sort_by(|a, b| sort_cmp(&plan.sort, &a.0, &b.0));
-            docs.truncate(k.max(1));
-        } else {
-            docs.sort_by(|a, b| sort_cmp(&plan.sort, &a.0, &b.0));
+            if docs.len() > k && k > 0 {
+                docs.select_nth_unstable_by(k - 1, |a, b| sort_cmp(&plan.sort, &a.0, &b.0));
+                docs.truncate(k);
+            }
         }
+        docs.sort_by(|a, b| sort_cmp(&plan.sort, &a.0, &b.0));
     }
 
     // ── 4. Skip + limit ──

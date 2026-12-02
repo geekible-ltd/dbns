@@ -367,6 +367,44 @@ impl<P: PageIo> Collection<P> {
         Ok(out)
     }
 
+    /// Batch fetch: merge a sorted id list against a streaming pk cursor —
+    /// one ordered leaf-chain walk instead of a tree descent per doc.
+    /// Returns `(id, doc)` in id order; missing ids are skipped.
+    pub fn get_many(
+        &self,
+        txn: &Transaction<'_, P>,
+        ids: &[DocumentId],
+    ) -> ndb_common::Result<Vec<(DocumentId, Document)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut want: Vec<u64> = ids.iter().map(|d| d.get()).collect();
+        want.sort_unstable();
+        want.dedup();
+        let mut out = Vec::with_capacity(want.len());
+        let mut i = 0usize;
+        for item in txn.cursor_in_from(&self.pk, &want[0].to_be_bytes())? {
+            let (k, entry) = item?;
+            let id = u64::from_be_bytes(
+                k.try_into()
+                    .map_err(|_| Error::Corruption("pk: bad key width".into()))?,
+            );
+            while i < want.len() && want[i] < id {
+                i += 1; // id not present in the tree — skip
+            }
+            if i >= want.len() {
+                break; // everything requested already found
+            }
+            if want[i] == id {
+                let bytes = self.docstore.read(&entry)?;
+                let doc = codec::decode(&bytes, &self.meta.dict)?;
+                out.push((DocumentId::new(id), doc));
+                i += 1;
+            }
+        }
+        Ok(out)
+    }
+
     // ── index admin (spec §8.1, §8.3) ──────────────────────────────────
 
     /// Creates a secondary index, backfilling from existing documents.
@@ -590,7 +628,10 @@ impl<P: PageIo> Collection<P> {
         let (def, tree) = self.index_pair(name)?;
         let prefix = encode_composite(parts);
         let mut out = Vec::new();
-        for (k, v) in txn.scan_in(tree)? {
+        // Seek to the first key >= prefix, then walk the contiguous
+        // prefix run — O(log n + hits) instead of a whole-tree scan.
+        for item in txn.cursor_in_from(tree, &prefix)? {
+            let (k, v) = item?;
             // Prefix-free encoding: a unique key either equals the prefix
             // or sorts disjointly; non-unique keys always carry the doc-id
             // suffix beyond it.
@@ -599,13 +640,14 @@ impl<P: PageIo> Collection<P> {
             } else {
                 k.len() > prefix.len() && k.starts_with(&prefix[..])
             };
-            if hit {
-                let id = u64::from_le_bytes(
-                    v.try_into()
-                        .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
-                );
-                out.push(DocumentId::new(id));
+            if !hit {
+                break; // keys are ordered — the run is over
             }
+            let id = u64::from_le_bytes(
+                v.try_into()
+                    .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
+            );
+            out.push(DocumentId::new(id));
         }
         Ok(out)
     }
@@ -623,25 +665,32 @@ impl<P: PageIo> Collection<P> {
     ) -> ndb_common::Result<Vec<(Vec<u8>, DocumentId)>> {
         let (def, tree) = self.index_pair(name)?;
         let mut out = Vec::new();
-        for (k, v) in txn.scan_in(tree)? {
+        // Seek to the first full key >= lo. Full keys carry the doc-id
+        // suffix, so a short field_key that is a prefix of `lo` can sort
+        // after `lo` — the `below` check still applies to early entries.
+        for item in txn.cursor_in_from(tree, lo)? {
+            let (k, v) = item?;
             let field_key = if def.unique || k.len() < 9 {
                 k.as_slice()
             } else {
                 &k[..k.len() - 9]
             };
-            let below = field_key >= lo;
+            if field_key < lo {
+                continue;
+            }
             let above = match hi {
                 Some(h) if inclusive_hi => field_key <= h,
                 Some(h) => field_key < h,
                 None => true,
             };
-            if below && above {
-                let id = u64::from_le_bytes(
-                    v.try_into()
-                        .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
-                );
-                out.push((k, DocumentId::new(id)));
+            if !above {
+                break; // ordered — nothing further can match
             }
+            let id = u64::from_le_bytes(
+                v.try_into()
+                    .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
+            );
+            out.push((k, DocumentId::new(id)));
         }
         Ok(out)
     }
@@ -659,19 +708,24 @@ impl<P: PageIo> Collection<P> {
         let lo_k = encode_composite(lo);
         let hi_k = encode_composite(hi);
         let mut out = Vec::new();
-        for (k, v) in txn.scan_in(tree)? {
+        for item in txn.cursor_in_from(tree, &lo_k)? {
+            let (k, v) = item?;
             let field_key = if def.unique || k.len() < 9 {
                 k.as_slice()
             } else {
                 &k[..k.len() - 9] // strip tag+u64 doc-id suffix
             };
-            if field_key >= lo_k.as_slice() && field_key < hi_k.as_slice() {
-                let id = u64::from_le_bytes(
-                    v.try_into()
-                        .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
-                );
-                out.push((k, DocumentId::new(id)));
+            if field_key < lo_k.as_slice() {
+                continue;
             }
+            if field_key >= hi_k.as_slice() {
+                break;
+            }
+            let id = u64::from_le_bytes(
+                v.try_into()
+                    .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
+            );
+            out.push((k, DocumentId::new(id)));
         }
         Ok(out)
     }

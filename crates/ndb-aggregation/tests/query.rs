@@ -578,3 +578,73 @@ fn vector_filter_residual_predicate() {
         .collect();
     assert_eq!(names, vec!["x", "y"]);
 }
+
+/// Phase-12 W1: the executor's bounded top-K (select + sort of k) and the
+/// batched `get_many` pk fetch must return exactly what a full sort over
+/// point lookups did — same docs, same order, same paging.
+#[test]
+fn bounded_topk_matches_full_sorted_result() {
+    let db = create_db();
+    // Larger inline seed so paging is meaningful (150 docs, 60 ages).
+    {
+        let mut txn = db.engine.txns().begin_write().unwrap();
+        db.engine.create_database(&mut txn, "app").unwrap();
+        db.engine
+            .create_collection(&mut txn, "app", "users", Schema::new())
+            .unwrap();
+        let mut coll = db.engine.collection(&txn, "app", "users").unwrap().unwrap();
+        coll.create_index(&mut txn, "by_age", &["age".into()], false, false)
+            .unwrap();
+        for n in 0..150i64 {
+            coll.insert(
+                &mut txn,
+                doc(&[
+                    ("name", s(&format!("u{n:03}"))),
+                    ("age", i(n % 60)),
+                    ("city", s(&format!("c{}", n % 4))),
+                ]),
+            )
+            .unwrap();
+        }
+        db.engine.save_meta(&mut txn, &coll).unwrap();
+        txn.commit().unwrap();
+    }
+
+    // Index-scan path: filter on by_age, residual on city, sort desc.
+    let full = find(
+        &db,
+        r#"{"collection":"users","database":"app",
+        "filter":{"age":{"$gte":10},"city":"c1"},"sort":{"age":-1,"name":1}}"#,
+    );
+    assert_eq!(full.len(), 29);
+
+    let paged = find(
+        &db,
+        r#"{"collection":"users","database":"app",
+        "filter":{"age":{"$gte":10},"city":"c1"},"sort":{"age":-1,"name":1},
+        "skip":3,"limit":5}"#,
+    );
+    let full_names: Vec<_> = full.iter().map(|d| d.get("name").cloned()).collect();
+    let page_names: Vec<_> = paged.iter().map(|d| d.get("name").cloned()).collect();
+    assert_eq!(page_names, full_names[3..8].to_vec());
+
+    // Docs fetched via get_many must be complete — all fields intact.
+    for d in &paged {
+        assert!(d.get("age").is_some() && d.get("city").is_some() && d.get("name").is_some());
+    }
+
+    // limit 0-edge: limit larger than the hit set, and skip past the end.
+    let all = find(
+        &db,
+        r#"{"collection":"users","database":"app",
+        "filter":{"age":{"$gte":10},"city":"c1"},"sort":{"age":-1,"name":1},"limit":500}"#,
+    );
+    assert_eq!(all.len(), full.len());
+    let none = find(
+        &db,
+        r#"{"collection":"users","database":"app",
+        "filter":{"age":{"$gte":10},"city":"c1"},"sort":{"age":-1,"name":1},
+        "skip":100,"limit":5}"#,
+    );
+    assert!(none.is_empty());
+}

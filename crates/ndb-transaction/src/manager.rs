@@ -416,6 +416,24 @@ impl<'m, P: PageIo> Transaction<'m, P> {
         Ok(out)
     }
 
+    /// Lazy versioned scan starting at `start_key` (inclusive): entries
+    /// are resolved at this transaction's snapshot as the caller pulls
+    /// them — the streaming counterpart to [`scan_in_from`](Self::scan_in_from)
+    /// for early-stop workloads (index range scans, ordered sorts) that
+    /// must not materialise the whole tree.
+    pub fn cursor_in_from(
+        &self,
+        tree: &Arc<BTree<P>>,
+        start_key: &[u8],
+    ) -> ndb_common::Result<VersionedCursor<P>> {
+        self.check_live()?;
+        Ok(VersionedCursor {
+            inner: tree.seek(start_key)?,
+            id: self.id,
+            snapshot_seq: self.snapshot_seq,
+        })
+    }
+
     /// Deletes `key` from `tree` at the snapshot (write txns only).
     pub fn delete_in(&mut self, tree: &Arc<BTree<P>>, key: &[u8]) -> ndb_common::Result<bool> {
         self.require_writer()?;
@@ -576,6 +594,39 @@ impl<'m, P: PageIo> Transaction<'m, P> {
         self.mgr.wal.append(self.id, WalRecord::Abort)?;
         self.mgr.wal.flush()?;
         Ok(())
+    }
+}
+
+/// Lazy versioned scan over a leaf-chain [`ndb_btree::Cursor`]: each pull
+/// decodes the stored `VersionedValue` and resolves it at the owning
+/// transaction's snapshot, yielding only visible `(key, value)` pairs.
+/// Tombstoned and not-yet-visible entries are skipped in place — callers
+/// see a clean ordered stream and may stop early without materialising
+/// the tail of the tree.
+pub struct VersionedCursor<P: PageIo> {
+    inner: ndb_btree::Cursor<P>,
+    id: TransactionId,
+    snapshot_seq: CommitSequence,
+}
+
+impl<P: PageIo> Iterator for VersionedCursor<P> {
+    type Item = ndb_common::Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (k, raw) = match self.inner.next()? {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            match VersionedValue::decode(&raw) {
+                Ok(vv) => {
+                    if let Some(data) = vv.resolve(self.id, self.snapshot_seq) {
+                        return Some(Ok((k, data)));
+                    }
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
     }
 }
 
