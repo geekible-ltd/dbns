@@ -700,6 +700,54 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       `ndb-index/tests/online_build.rs::chunked_build_survives_root_splits`
       (red-verified: same `missing vector` error without the fix).
 
+### Phase 12 — search-architecture performance hardening — work items
+
+Read path + caching + optimiser stats, verified against the release-mode
+matrix (`docs/ops/benchmarking.md` §23.2 table — baseline `31773a3`).
+
+- [x] **W0 baseline**: release worktree at `31773a3`, 5k-doc corpus, all
+      workloads measured before any change (`docs/ops/benchmarking.md`).
+- [x] **W1 bounded index access** (`5bbd8ed`): `VersionedCursor`/
+      `cursor_in_from` — lazy per-pull versioned resolution over
+      `BTree::seek`; `lookup`/`lookup_ordered_range`/`lookup_ordered`
+      rewritten with range early-break (O(log n + hits) not O(tree));
+      `get_many` sorted-merge pk reads; executor doc pass-through
+      (index hits carry fetched docs — no second pk read), `get_many`
+      batch fetch, `select_nth` bounded top-K. Measured: `fetch_count`
+      boundedness asserted; REST find −17%, large −33%.
+- [x] **W2 ordered scans + covering plans** (`30173ad`):
+      `decode_composite` (escape-aware inverse); `IndexOrderedScan`
+      access path — streaming index-order walk that serves asc
+      sort+skip+limit with early stop (desc stays in-memory — cursor
+      is forward-only); covering plans synthesise projections from
+      decoded key parts + per-field type tags appended to entry
+      values (`TAG_*`, backwards-compatible 8-byte fallback);
+      `index::entry_docid` parses the docid prefix everywhere.
+      Fixed latent bug: prefix point-ranges on composite indexes
+      returned 0 hits (`composite_point_range_matches_prefix_run`).
+- [x] **W3 real optimiser statistics** (`265b7cc`): `IndexDef.stats`
+      `{key_count, min_key, max_key}` persisted as a fourth trailing
+      meta section, maintained by write/remove/backfill/rebuild
+      entry paths (bounds extend on insert; boundary-min deletes
+      rescan via cursor; boundary-max deletes stay stale — no reverse
+      cursor — a bounded conservative overestimate). Range on an
+      index's first field → `|hi−lo|/|max−min|` selectivity on decoded
+      numeric parts (uniform assumption); estimates scale by
+      `key_count` so sparse indexes stop charging `doc_count`.
+      `stats_epoch` bumps per meta save → plan cache stores
+      `(epoch, choice)` — stat changes invalidate picks in place.
+      EXPLAIN prints `~N entries`; verified live (est 25%/~1285 on
+      `age ∈ [25,45)`).
+- [x] **W4 verify + docs**: release matrix re-run — find −24%,
+      filter-multi −23%, large −31% vs baseline; text legs ~noise;
+      table + notes in `docs/ops/benchmarking.md`.
+
+Follow-ups: desc sorts need a reverse cursor (evaluate latch ordering);
+NDV sketches for per-field equality selectivity (0.1 heuristic remains);
+stats drift on rolled-back write txns is advisory-only (next save
+self-corrects); max_key staleness after boundary deletes; WAL weight at
+scale still open; cold/warm benchmark splits.
+
 ## ADRs written (spec §28)
 - [x] ADR-001 Rust language
 - [x] ADR-002 Cargo workspace

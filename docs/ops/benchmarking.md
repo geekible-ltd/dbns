@@ -152,31 +152,51 @@ Driver over REST @3k docs, 4 clients (wire time incl.):
 commit `31773a3` (pre-W1); W1 = `5bbd8ed` (seek-cursor index access +
 executor double-read fixes).
 
-| Workload | Baseline P50 / P95 | W1 P50 / P95 | Δ P50 |
-|---|---|---|---|
-| pk | 0.26 / 0.56 ms | 0.25 / 0.53 ms | −4% |
-| find | 6.49 / 9.51 ms | 5.42 / 7.44 ms | −17% |
-| filter-multi | 6.35 / 9.02 ms | 5.36 / 7.55 ms | −16% |
-| search | 7.56 / 11.36 ms | 6.96 / 10.44 ms | −8% |
-| fuzzy | 18.88 / 27.43 ms | 17.70 / 26.14 ms | −6% |
-| bm25 | 8.76 / 11.93 ms | 8.34 / 11.61 ms | −5% |
-| vector | 0.23 / 0.48 ms | 0.23 / 0.51 ms | ~0 |
-| hybrid | 8.12 / 12.21 ms | 8.29 / 12.64 ms | ~0 |
-| large | 64.98 / 76.21 ms | 43.23 / 54.02 ms | −33% |
-| find + `--writers 4` | 14.56 / 23.23 ms | 12.45 / 19.03 ms | −15% |
-| search + writers + `--index-build` | 22.77 / 38.62 ms | 22.49 / 37.33 ms | ~0 |
+| Workload | Baseline P50 / P95 | W1 P50 / P95 | W3 P50 / P95 | Δ P50 vs base |
+|---|---|---|---|---|
+| pk | 0.26 / 0.56 ms | 0.25 / 0.53 ms | 0.24 / 0.50 ms | −8% |
+| find | 6.49 / 9.51 ms | 5.42 / 7.44 ms | 4.96 / 6.94 ms | −24% |
+| filter-multi | 6.35 / 9.02 ms | 5.36 / 7.55 ms | 4.86 / 6.78 ms | −23% |
+| search | 7.56 / 11.36 ms | 6.96 / 10.44 ms | 7.47 / 11.01 ms | ~noise |
+| fuzzy | 18.88 / 27.43 ms | 17.70 / 26.14 ms | 18.66 / 28.48 ms | ~noise |
+| bm25 | 8.76 / 11.93 ms | 8.34 / 11.61 ms | 8.50 / 11.43 ms | ~noise |
+| vector | 0.23 / 0.48 ms | 0.23 / 0.51 ms | 0.23 / 0.53 ms | ~0 |
+| hybrid | 8.12 / 12.21 ms | 8.29 / 12.64 ms | 9.07 / 13.39 ms | ~noise |
+| large | 64.98 / 76.21 ms | 43.23 / 54.02 ms | 44.54 / 59.76 ms | −31% |
+| find + `--writers 4` | 14.56 / 23.23 ms | 12.45 / 19.03 ms | 13.29 / 22.37 ms | −9% |
+| search + writers + `--index-build` | 22.77 / 38.62 ms | 22.49 / 37.33 ms | 25.79 / 61.93 ms | noisy ↓ |
 
-In-process (`w/` Criterion, bench profile) — W1 after:
+W3 = `265b7cc` (ordered scans + covering plans + real optimiser stats).
+The structured paths keep improving (find/filter-multi −23/24% vs
+baseline); the text legs are unchanged within run noise (they were never
+tree-scan-bound). `large` holds at −31%: the win came from W1's bounded
+cursor + `get_many` batching; W2's `IndexOrderedScan` only engages on
+sort-bearing queries, which `large` isn't. The writer variants swing
+with checkpoint timing — treat ±15% as noise there.
+
+Phase-12 correctness fix worth noting: the W2 prefix fix
+(`composite_point_range_matches_prefix_run`) repaired short-bound point
+ranges on composite indexes (returned 0 hits); the `03b` in-process
+bench uses a full two-part prefix and was never on the buggy path — its
+14.7 µs is a real bounded-seek number.
+
+In-process (`w/` Criterion, bench profile) — post-W3, unchanged vs W1
+(W2/W3 touch planning and ordered-scan paths, not these hot loops):
 
 - `01_exact_lookup` 7.3 µs · `02_filter_single` 3.8 ms ·
-  `03a_filter_multi_find` 3.65 ms · `03b_composite` **14.7 µs** (was
-  0.7 ms — prefix seek vs full-tree scan) · `04_text_match` 1.4 ms ·
-  `05_fuzzy` 3.8 ms · `06_bm25` 1.8 ms · `07_vector` 0.12 ms ·
-  `08_hybrid` 1.7 ms · `09_large_result` 7.1 ms
+  `03a_filter_multi_find` 3.8 ms · `03b_composite` **14.7 µs** (was
+  0.7 ms pre-W1 — prefix seek vs full-tree scan) · `04_text_match` 1.4 ms ·
+  `05_fuzzy` 3.7 ms · `06_bm25` 1.8 ms · `07_vector` 0.11 ms ·
+  `08_hybrid` 1.8 ms · `09_large_result` 6.8 ms
 
 All §23.2 latency targets hold on the wire numbers (pk P95 ≪ 5 ms;
-search P95 ≪ 50 ms). `large` still has the fattest tail — W2's
-index-ordered streaming sort is aimed there next.
+search P95 ≪ 50 ms). `large` still has the fattest tail — the remaining
+cost is doc fetch + serialisation, not index access.
+
+EXPLAIN now reports real estimates — e.g. `age ∈ [25,45)` on the 5k
+corpus → `index 'by_age' range scan (est 25% selectivity, ~1285
+entries)` — selectivity derived from persisted index min/max bounds and
+scaled by `key_count`, not the old flat 0.33 heuristic.
 
 ## Interpreting write-path numbers
 
