@@ -56,6 +56,25 @@ pub enum AccessPath {
         index: String,
         ranges: Vec<(Vec<KeyPart>, Option<Vec<KeyPart>>, bool)>,
     },
+    /// Secondary-index scan walked in key order — chosen when the query's
+    /// sort fields are the index's leading fields past the equality
+    /// prefix, all ascending (the cursor is forward-only). The executor
+    /// streams `(key, doc_id)` pairs, applies the residual, and stops
+    /// pulling at `skip+limit` — no materialisation, no sort pass.
+    /// Caveat: the order is the *index encoding's* order — `Int`, `UInt`
+    /// and `Float` tags segregate, so a field mixing numeric types yields
+    /// tag order rather than `cmp_values`' unified numeric order.
+    /// `covered` = every field the query needs (residual ∪ sort ∪
+    /// projection) lives in the index key, so docs are synthesised from
+    /// decoded key parts and the pk fetch is skipped per entry that
+    /// decodes unambiguously.
+    IndexOrderedScan {
+        index: String,
+        lo: Vec<KeyPart>,
+        hi: Option<Vec<KeyPart>>,
+        hi_inclusive: bool,
+        covered: bool,
+    },
     /// Full collection scan.
     FullScan,
     /// Full-text search → scored doc ids.

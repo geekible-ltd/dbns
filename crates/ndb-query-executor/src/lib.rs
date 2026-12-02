@@ -299,11 +299,79 @@ pub fn execute_find<P: PageIo>(
     let mut scanned = 0u64;
     let mut bytes = 0u64;
 
+    // ── 0. Ordered index scan — streamed in key order, early-stops at
+    // skip+limit; the index order IS the sort order so no sort pass runs.
+    if let AccessPath::IndexOrderedScan {
+        index,
+        lo,
+        hi,
+        hi_inclusive,
+        covered,
+    } = &plan.access
+    {
+        let lo_k = encode_composite(lo);
+        let hi_k = hi.as_ref().map(|h| encode_composite(h));
+        let cur = coll.index_range_cursor(txn, index, &lo_k, hi_k.as_deref(), *hi_inclusive)?;
+        let mut docs: Vec<(Document, Option<f64>)> = Vec::new();
+        let mut passed = 0u64; // residual-passing rows seen (skip counts these)
+        for item in cur {
+            let (full_key, value) = item?;
+            scanned += 1;
+            limits.check(scanned, bytes, start)?;
+            let id = ndb_index::index::entry_docid(&value)?;
+            let doc = if *covered {
+                match coll.covered_doc(index, &full_key, &value)? {
+                    Some(d) => d,
+                    // Ambiguous entry → honest pk fetch for just this row.
+                    None => match coll.get(txn, id)? {
+                        Some(d) => d,
+                        None => continue,
+                    },
+                }
+            } else {
+                match coll.get(txn, id)? {
+                    Some(d) => d,
+                    None => continue,
+                }
+            };
+            if let Some(f) = &plan.residual
+                && !eval(f, &doc)?
+            {
+                continue;
+            }
+            bytes += approx_size(&doc) as u64;
+            passed += 1;
+            if passed <= plan.skip {
+                continue;
+            }
+            docs.push((doc, None));
+            if let Some(l) = plan.limit
+                && docs.len() as u64 >= l
+            {
+                break; // early-stop — index order already satisfies sort
+            }
+        }
+        let mut out = Vec::with_capacity(docs.len());
+        for (mut doc, _) in docs {
+            if let Some(p) = &plan.projection {
+                apply_projection(&mut doc, p);
+            }
+            out.push(doc);
+        }
+        limits.check(scanned, bytes, start)?;
+        return Ok(QueryResult {
+            docs: out,
+            explain: plan.explain.clone(),
+            scores: None,
+        });
+    }
+
     // ── 1. Candidate (id → score, doc?) stream from the access path ──
     // Access paths that already read documents pass them through — a
     // second pk fetch per candidate was the dominant cost on scans and
     // vector hits (Phase 12 perf).
     let mut scored: Vec<(u64, Option<f64>, Option<Document>)> = match &plan.access {
+        AccessPath::IndexOrderedScan { .. } => unreachable!("handled above"),
         AccessPath::PkLookup { id } => vec![(*id, None, None)],
         AccessPath::FullScan => coll
             .scan(txn)?

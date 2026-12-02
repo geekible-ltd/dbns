@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ndb-btree = { path = "../ndb-btree" }
 ndb-common = { path = "../ndb-common" }
 ndb-document = { path = "../ndb-document" }
 ndb-query-ast = { path = "../ndb-query-ast" }

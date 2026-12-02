@@ -1893,6 +1893,7 @@ dependencies = [
 name = "ndb-query-optimizer"
 version = "0.1.0"
 dependencies = [
+ "ndb-btree",
  "ndb-common",
  "ndb-document",
  "ndb-query-ast",

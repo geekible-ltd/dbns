@@ -145,6 +145,39 @@ Driver over REST @3k docs, 4 clients (wire time incl.):
 - `search` + `--writers 4`: P50 ~18 ms (P99 ~55 ms) — reads degrade
   predictably under the single-writer commit serialisation
 
+## §23.2 release-mode baseline (Phase-12 W0)
+
+5000 docs (`load`, all 5 indexes ready), `--concurrency 16`,
+`--duration 6`, release build, macOS dev machine. Baseline =
+commit `31773a3` (pre-W1); W1 = `5bbd8ed` (seek-cursor index access +
+executor double-read fixes).
+
+| Workload | Baseline P50 / P95 | W1 P50 / P95 | Δ P50 |
+|---|---|---|---|
+| pk | 0.26 / 0.56 ms | 0.25 / 0.53 ms | −4% |
+| find | 6.49 / 9.51 ms | 5.42 / 7.44 ms | −17% |
+| filter-multi | 6.35 / 9.02 ms | 5.36 / 7.55 ms | −16% |
+| search | 7.56 / 11.36 ms | 6.96 / 10.44 ms | −8% |
+| fuzzy | 18.88 / 27.43 ms | 17.70 / 26.14 ms | −6% |
+| bm25 | 8.76 / 11.93 ms | 8.34 / 11.61 ms | −5% |
+| vector | 0.23 / 0.48 ms | 0.23 / 0.51 ms | ~0 |
+| hybrid | 8.12 / 12.21 ms | 8.29 / 12.64 ms | ~0 |
+| large | 64.98 / 76.21 ms | 43.23 / 54.02 ms | −33% |
+| find + `--writers 4` | 14.56 / 23.23 ms | 12.45 / 19.03 ms | −15% |
+| search + writers + `--index-build` | 22.77 / 38.62 ms | 22.49 / 37.33 ms | ~0 |
+
+In-process (`w/` Criterion, bench profile) — W1 after:
+
+- `01_exact_lookup` 7.3 µs · `02_filter_single` 3.8 ms ·
+  `03a_filter_multi_find` 3.65 ms · `03b_composite` **14.7 µs** (was
+  0.7 ms — prefix seek vs full-tree scan) · `04_text_match` 1.4 ms ·
+  `05_fuzzy` 3.8 ms · `06_bm25` 1.8 ms · `07_vector` 0.12 ms ·
+  `08_hybrid` 1.7 ms · `09_large_result` 7.1 ms
+
+All §23.2 latency targets hold on the wire numbers (pk P95 ≪ 5 ms;
+search P95 ≪ 50 ms). `large` still has the fattest tail — W2's
+index-ordered streaming sort is aimed there next.
+
 ## Interpreting write-path numbers
 
 Single-txn writes include WAL append + fsync — ~4 ms is fsync-bound on

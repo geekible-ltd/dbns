@@ -17,7 +17,7 @@
 
 mod collection;
 mod docstore;
-mod index;
+pub mod index;
 mod meta;
 
 pub use collection::Collection;

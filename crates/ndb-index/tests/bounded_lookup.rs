@@ -436,3 +436,33 @@ fn get_many_returns_requested_docs_sorted() {
     // Empty request short-circuits.
     assert!(c.get_many(&txn, &[]).unwrap().is_empty());
 }
+/// Regression (W2): a point range on a *prefix* of a composite index —
+/// `lo == hi == [v]` inclusive — must return every entry under that
+/// prefix, not zero. `hi` is a prefix bound, not a full-key equality.
+#[test]
+fn composite_point_range_matches_prefix_run() {
+    let (db, _t) = create_db();
+    seed(&db);
+    let txn = db.engine.txns().begin().unwrap();
+    let c = db
+        .engine
+        .collection(&txn, "app", "users")
+        .unwrap()
+        .unwrap();
+    use ndb_btree::key::encode_composite;
+    let lo = encode_composite(&[KeyPart::UInt(42)]);
+    let hits = c
+        .lookup_ordered_range(&txn, "by_age_city", &lo, Some(&lo), true)
+        .unwrap();
+    let mut got: Vec<_> = hits.iter().map(|(_, id)| *id).collect();
+    got.sort();
+    let want = reference(&db, |d| d.get("age") == Some(&Value::UInt(42)));
+    assert_eq!(got, want);
+    assert_eq!(got.len(), (N / 100) as usize);
+
+    // Exclusive end bound on the same prefix → nothing.
+    let none = c
+        .lookup_ordered_range(&txn, "by_age_city", &lo, Some(&lo), false)
+        .unwrap();
+    assert!(none.is_empty());
+}

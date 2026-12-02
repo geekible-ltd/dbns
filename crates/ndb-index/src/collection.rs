@@ -16,10 +16,10 @@ use crate::meta::{
 use ndb_analyzer::{Analyzer, AnalyzerConfig};
 use ndb_bm25::{Bm25, WeightedScorer};
 use ndb_btree::BTree;
-use ndb_btree::key::{KeyPart, encode_composite};
+use ndb_btree::key::{KeyPart, decode_composite, encode_composite};
 use ndb_common::error::Error;
 use ndb_common::ids::DocumentId;
-use ndb_document::{Document, EncodeOptions, Schema, codec};
+use ndb_document::{Document, EncodeOptions, Schema, Value, codec};
 use ndb_hnsw::{HnswConfig, HnswIndex};
 use ndb_hybrid::{Candidate, Leg, fuse as fuseHybrid};
 use ndb_inverted::query::{Hit, TextQuery};
@@ -502,11 +502,7 @@ impl<P: PageIo> Collection<P> {
                 if let Some((k, v)) = index::entry(&def, &doc.fields, doc.id.get())? {
                     match txn.get_in(&tree, &k)? {
                         Some(existing) if def.unique => {
-                            let owner = u64::from_le_bytes(
-                                existing.try_into().map_err(|_| {
-                                    Error::Corruption("index: bad owner".into())
-                                })?,
-                            );
+                            let owner = index::entry_docid(&existing)?.get();
                             if owner != doc.id.get() {
                                 return Err(Error::InvalidInput(format!(
                                     "unique index '{name}' violation on existing documents"
@@ -643,11 +639,7 @@ impl<P: PageIo> Collection<P> {
             if !hit {
                 break; // keys are ordered — the run is over
             }
-            let id = u64::from_le_bytes(
-                v.try_into()
-                    .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
-            );
-            out.push(DocumentId::new(id));
+            out.push(index::entry_docid(&v)?);
         }
         Ok(out)
     }
@@ -663,36 +655,31 @@ impl<P: PageIo> Collection<P> {
         hi: Option<&[u8]>,
         inclusive_hi: bool,
     ) -> ndb_common::Result<Vec<(Vec<u8>, DocumentId)>> {
+        self.index_range_cursor(txn, name, lo, hi, inclusive_hi)?
+            .map(|r| r.and_then(|(k, v)| index::entry_docid(&v).map(|id| (k, id))))
+            .collect()
+    }
+
+    /// Lazy index-range walk over pre-encoded key bounds — yields
+    /// `(full_key, doc_id)` in key order and stops pulling once `hi` is
+    /// passed, so `take(n)` callers never touch entries beyond their need
+    /// (ordered scans that early-stop at `skip+limit`).
+    pub fn index_range_cursor(
+        &self,
+        txn: &Transaction<'_, P>,
+        name: &str,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        inclusive_hi: bool,
+    ) -> ndb_common::Result<IndexRangeCursor<P>> {
         let (def, tree) = self.index_pair(name)?;
-        let mut out = Vec::new();
-        // Seek to the first full key >= lo. Full keys carry the doc-id
-        // suffix, so a short field_key that is a prefix of `lo` can sort
-        // after `lo` — the `below` check still applies to early entries.
-        for item in txn.cursor_in_from(tree, lo)? {
-            let (k, v) = item?;
-            let field_key = if def.unique || k.len() < 9 {
-                k.as_slice()
-            } else {
-                &k[..k.len() - 9]
-            };
-            if field_key < lo {
-                continue;
-            }
-            let above = match hi {
-                Some(h) if inclusive_hi => field_key <= h,
-                Some(h) => field_key < h,
-                None => true,
-            };
-            if !above {
-                break; // ordered — nothing further can match
-            }
-            let id = u64::from_le_bytes(
-                v.try_into()
-                    .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
-            );
-            out.push((k, DocumentId::new(id)));
-        }
-        Ok(out)
+        Ok(IndexRangeCursor {
+            inner: txn.cursor_in_from(tree, lo)?,
+            lo: lo.to_vec(),
+            hi: hi.map(|h| h.to_vec()),
+            inclusive_hi,
+            unique: def.unique,
+        })
     }
 
     /// Index entries ordered by key — range scans fall out of the B+Tree's
@@ -704,30 +691,81 @@ impl<P: PageIo> Collection<P> {
         lo: &[KeyPart],
         hi: &[KeyPart],
     ) -> ndb_common::Result<Vec<(Vec<u8>, DocumentId)>> {
-        let (def, tree) = self.index_pair(name)?;
         let lo_k = encode_composite(lo);
         let hi_k = encode_composite(hi);
-        let mut out = Vec::new();
-        for item in txn.cursor_in_from(tree, &lo_k)? {
-            let (k, v) = item?;
-            let field_key = if def.unique || k.len() < 9 {
-                k.as_slice()
-            } else {
-                &k[..k.len() - 9] // strip tag+u64 doc-id suffix
-            };
-            if field_key < lo_k.as_slice() {
-                continue;
-            }
-            if field_key >= hi_k.as_slice() {
-                break;
-            }
-            let id = u64::from_le_bytes(
-                v.try_into()
-                    .map_err(|_| Error::Corruption("index: bad doc_id value".into()))?,
-            );
-            out.push((k, DocumentId::new(id)));
+        self.index_range_cursor(txn, name, &lo_k, Some(&hi_k), false)?
+            .map(|r| r.and_then(|(k, v)| index::entry_docid(&v).map(|id| (k, id))))
+            .collect()
+    }
+
+    /// Rebuilds a document wholly from an index entry — the covering-plan
+    /// path: `(full_key, value)` decoded back into fields + doc id, no pk
+    /// fetch. Returns `None` when the entry can't produce faithful fields
+    /// (untyped entry with ambiguous `Int`/`Bytes` parts, arity mismatch)
+    /// — callers fall back to a pk read for that entry.
+    pub fn covered_doc(
+        &self,
+        name: &str,
+        full_key: &[u8],
+        value: &[u8],
+    ) -> ndb_common::Result<Option<Document>> {
+        let (def, _) = self.index_pair(name)?;
+        let id = index::entry_docid(value)?;
+        let field_key: &[u8] = if def.unique || full_key.len() < 9 {
+            full_key
+        } else {
+            &full_key[..full_key.len() - 9]
+        };
+        let Some(parts) = decode_composite(field_key) else {
+            return Ok(None);
+        };
+        let expect = def.fields.len() + usize::from(!def.unique);
+        if parts.len() != expect {
+            return Ok(None);
         }
-        Ok(out)
+        if !def.unique {
+            // The encoded doc-id suffix must agree with the entry value —
+            // a mismatch is a corrupt entry, not a fallback case.
+            match parts.last() {
+                Some(KeyPart::UInt(u)) if *u == id.get() => {}
+                _ => {
+                    return Err(Error::Corruption(format!(
+                        "index '{name}': key doc-id disagrees with entry value"
+                    )));
+                }
+            }
+        }
+        let field_parts = &parts[..def.fields.len()];
+        let mut doc = Document::empty(id);
+        match index::entry_tags(value) {
+            Some(tags) if tags.len() == def.fields.len() => {
+                for (i, fname) in def.fields.iter().enumerate() {
+                    if tags[i] == index::TAG_ABSENT {
+                        continue; // field genuinely missing on this doc
+                    }
+                    let Some(v) = index::value_for_tag(tags[i], &field_parts[i]) else {
+                        return Ok(None);
+                    };
+                    doc.fields.insert(fname.clone(), v);
+                }
+            }
+            _ => {
+                // Untyped (pre-tag) entry — only self-describing parts can
+                // be synthesised: `Int` could be `DateTime`, `Bytes` could
+                // be `Uuid` or the absent-slot encoding.
+                for (i, fname) in def.fields.iter().enumerate() {
+                    let v = match &field_parts[i] {
+                        KeyPart::UInt(u) => Value::UInt(*u),
+                        KeyPart::Str(s) => Value::String(s.clone()),
+                        KeyPart::Bool(b) => Value::Bool(*b),
+                        KeyPart::Float(f) => Value::Float(*f),
+                        _ => return Ok(None),
+                    };
+                    doc.fields.insert(fname.clone(), v);
+                }
+            }
+        }
+        Ok(Some(doc))
     }
 
     /// Rebuilds an index from documents — validation/repair (spec §8.1).
@@ -787,11 +825,7 @@ impl<P: PageIo> Collection<P> {
                 if def.unique
                     && let Some(owner) = txn.get_in(tree, &k)?
                 {
-                    let owner = u64::from_le_bytes(
-                        owner
-                            .try_into()
-                            .map_err(|_| Error::Corruption("index: bad owner".into()))?,
-                    );
+                    let owner = index::entry_docid(&owner)?.get();
                     if owner != doc.id.get() {
                         return Err(Error::InvalidInput(format!(
                             "unique index '{}' violation: doc {} already holds the key",
@@ -1510,5 +1544,70 @@ impl<P: PageIo> Collection<P> {
             }
         }
         Ok(out)
+    }
+}
+
+/// Lazy index-range iterator — wraps a [`VersionedCursor`] with the
+/// lo/hi field-key bounds so each pull resolves one versioned entry.
+/// `Iterator::Item` is `(full_key, raw_value)` — the doc id is the
+/// value's first 8 bytes (see [`index::entry_docid`]); type tags may
+/// follow for covering plans. The stream ends when the hi bound is
+/// passed. Stopping early costs nothing beyond the entries pulled.
+pub struct IndexRangeCursor<P: PageIo> {
+    inner: ndb_transaction::VersionedCursor<P>,
+    lo: Vec<u8>,
+    hi: Option<Vec<u8>>,
+    inclusive_hi: bool,
+    unique: bool,
+}
+
+impl<P: PageIo> IndexRangeCursor<P> {
+    /// The field portion of a full index key (strips the 9-byte
+    /// tag+u64 doc-id suffix on non-unique indexes).
+    pub fn field_key<'a>(&self, full: &'a [u8]) -> &'a [u8] {
+        if self.unique || full.len() < 9 {
+            full
+        } else {
+            &full[..full.len() - 9]
+        }
+    }
+}
+
+impl<P: PageIo> Iterator for IndexRangeCursor<P> {
+    type Item = ndb_common::Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for item in &mut self.inner {
+            let (k, v) = match item {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            // Seek lands at the first full key >= lo, but a short
+            // field_key that prefixes `lo` sorts before it while its
+            // doc-id-suffixed entries sort after — recheck the bound.
+            let field_key: &[u8] = if self.unique || k.len() < 9 {
+                &k
+            } else {
+                &k[..k.len() - 9]
+            };
+            if field_key < self.lo.as_slice() {
+                continue;
+            }
+            let above = match &self.hi {
+                // Inclusive hi is a *prefix* bound: entries under
+                // enc([42, city, …]) all carry enc([42]) as a prefix, so
+                // `field_key <= h` alone would miss every composite hit.
+                Some(h) if self.inclusive_hi => {
+                    field_key < h.as_slice() || field_key.starts_with(h.as_slice())
+                }
+                Some(h) => field_key < h.as_slice(),
+                None => true,
+            };
+            if !above {
+                return None; // ordered — nothing further can match
+            }
+            return Some(Ok((k, v)));
+        }
+        None
     }
 }

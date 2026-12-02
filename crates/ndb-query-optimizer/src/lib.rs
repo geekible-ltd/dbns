@@ -5,6 +5,7 @@
 //! cheapest-first, applies top-K/bounded-memory choices, and caches plans
 //! by query shape (§13 plan caching).
 
+use ndb_btree::key::KeyPart;
 use ndb_query_ast::*;
 use ndb_query_planner::*;
 use std::collections::HashMap;
@@ -21,6 +22,9 @@ enum AccessChoice {
     Text,
     Vector,
     Index(String),
+    /// Sort-ordered index walk with no filter role (lo unbounded) —
+    /// chosen for `sort`+`limit` queries the filter can't drive.
+    IndexOrdered(String),
     Scan,
 }
 
@@ -172,19 +176,64 @@ impl Optimizer {
                 let Some(best) = index_candidates(filter, &narrowed)?.into_iter().next() else {
                     return Ok(None);
                 };
+                // Same sort-matched upgrade as `choose` — the sort and
+                // limit come from the current query, not the cache.
+                if let Some(idx) = stats.indexes.iter().find(|i| i.name == best.index_name)
+                    && let Some(path) = ordered_scan(q, idx, &best)
+                {
+                    explain.push(format!(
+                        "access: index '{}' ordered scan (est {:.0}% selectivity)",
+                        best.index_name,
+                        best.selectivity * 100.0
+                    ));
+                    let est = ((n as f64) * best.selectivity).max(1.0) as u64;
+                    assemble(q, path, &best.consumed, est, explain)
+                } else {
+                    explain.push(format!(
+                        "access: index '{}' range scan (est {:.0}% selectivity)",
+                        best.index_name,
+                        best.selectivity * 100.0
+                    ));
+                    let est = ((n as f64) * best.selectivity).max(1.0) as u64;
+                    assemble(
+                        q,
+                        AccessPath::IndexScan {
+                            index: best.index_name.clone(),
+                            ranges: best.ranges.clone(),
+                        },
+                        &best.consumed,
+                        est,
+                        explain,
+                    )
+                }
+            }
+            (AccessChoice::IndexOrdered(name), _) => {
+                // Sort-serving walk on a named index — valid only while
+                // the index exists and the query's sort still matches it.
+                let Some(idx) = stats.indexes.iter().find(|i| i.name == *name) else {
+                    return Ok(None);
+                };
+                if !sort_matches(&q.sort, &idx.fields, 0) {
+                    return Ok(None);
+                }
+                let est = if q.filter.is_some() {
+                    n
+                } else {
+                    (q.skip + q.limit.unwrap_or(n)).min(n)
+                };
                 explain.push(format!(
-                    "access: index '{}' range scan (est {:.0}% selectivity)",
-                    best.index_name,
-                    best.selectivity * 100.0
+                    "access: index '{name}' ordered scan (sort-serving, est {est})"
                 ));
-                let est = ((n as f64) * best.selectivity).max(1.0) as u64;
                 assemble(
                     q,
-                    AccessPath::IndexScan {
-                        index: best.index_name.clone(),
-                        ranges: best.ranges.clone(),
+                    AccessPath::IndexOrderedScan {
+                        index: idx.name.clone(),
+                        lo: Vec::new(),
+                        hi: None,
+                        hi_inclusive: false,
+                        covered: uncovered_fields(q, &[], &idx.fields).is_some(),
                     },
-                    &best.consumed,
+                    &[],
                     est,
                     explain,
                 )
@@ -247,11 +296,47 @@ impl Optimizer {
 
             // 3) secondary index ranges — pick minimum estimated scan.
             let cands = index_candidates(filter, stats)?;
-            if let Some(best) = cands.iter().min_by(|a, b| {
+            let best = cands.iter().min_by(|a, b| {
                 a.selectivity
                     .partial_cmp(&b.selectivity)
                     .unwrap_or(std::cmp::Ordering::Equal)
-            }) {
+            });
+
+            // Sort-matched upgrade: the winning index may already serve
+            // the sort order — stream it instead of sorting in memory.
+            if let Some(best) = best
+                && let Some(idx) = stats.indexes.iter().find(|i| i.name == best.index_name)
+                && let Some(path) = ordered_scan(q, idx, best)
+            {
+                explain.push(format!(
+                    "access: index '{}' ordered scan (est {:.0}% selectivity)",
+                    best.index_name,
+                    best.selectivity * 100.0
+                ));
+                let est = ((n as f64) * best.selectivity).max(1.0) as u64;
+                let mut p = assemble(q, path, &best.consumed, est, explain);
+                self.order_residual(&mut p);
+                return Ok((AccessChoice::Index(best.index_name.clone()), p));
+            }
+
+            // Standalone ordered scan: another index serves the sort —
+            // compare its walk bound against the filter winner's est.
+            let ordered = ordered_candidates(q, stats);
+            let best_ordered = ordered.iter().min_by_key(|(_, _, est)| *est);
+            let filter_est = best.map(|b| ((n as f64) * b.selectivity).max(1.0) as u64);
+            if let Some((idx, path, est)) = best_ordered
+                && filter_est.is_none_or(|fe| *est <= fe)
+            {
+                explain.push(format!(
+                    "access: index '{}' ordered scan (sort-serving, est {est})",
+                    idx.name
+                ));
+                let mut p = assemble(q, path.clone(), &[], *est, explain);
+                self.order_residual(&mut p);
+                return Ok((AccessChoice::IndexOrdered(idx.name.clone()), p));
+            }
+
+            if let Some(best) = best {
                 explain.push(format!(
                     "access: index '{}' range scan (est {:.0}% selectivity)",
                     best.index_name,
@@ -271,6 +356,18 @@ impl Optimizer {
                 self.order_residual(&mut p);
                 return Ok((AccessChoice::Index(best.index_name.clone()), p));
             }
+        }
+
+        // 3b) no filter at all — a sort still admits an ordered walk.
+        let ordered = ordered_candidates(q, stats);
+        if let Some((idx, path, est)) = ordered.iter().min_by_key(|(_, _, est)| *est) {
+            explain.push(format!(
+                "access: index '{}' ordered scan (sort-serving, est {est})",
+                idx.name
+            ));
+            let mut p = assemble(q, path.clone(), &[], *est, explain);
+            self.order_residual(&mut p);
+            return Ok((AccessChoice::IndexOrdered(idx.name.clone()), p));
         }
 
         // 4) full scan.
@@ -306,6 +403,145 @@ impl Optimizer {
             },
         });
     }
+}
+
+/// Leading index fields pinned to a single point value by a range
+/// bound: the longest common prefix of `lo`/`hi`. Entries inside the
+/// range share those fields, so the index stream is ordered by the
+/// fields after `fixed`.
+fn fixed_prefix(lo: &[KeyPart], hi: Option<&[KeyPart]>) -> usize {
+    match hi {
+        Some(h) => lo
+            .iter()
+            .zip(h.iter())
+            .take_while(|(a, b)| a == b)
+            .count(),
+        None => 0,
+    }
+}
+
+/// `sort` is served in index order when its keys — all ascending (the
+/// cursor walks forward only) — are exactly the index fields following
+/// the `fixed` pinned prefix.
+fn sort_matches(sort: &[SortKey], fields: &[String], fixed: usize) -> bool {
+    !sort.is_empty()
+        && sort.iter().all(|k| k.dir == SortDir::Asc)
+        && fixed + sort.len() <= fields.len()
+        && sort
+            .iter()
+            .enumerate()
+            .all(|(i, k)| fields[fixed + i] == k.field)
+}
+
+/// Fields the query needs beyond `consumed` conjuncts: residual filters,
+/// sort keys, projections. `_id`/`id` always come free from the entry's
+/// doc-id. `None` = the index can't supply everything (e.g. exclusion
+/// projections need every field).
+fn uncovered_fields(
+    q: &FindQuery,
+    consumed: &[usize],
+    fields: &[String],
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut need = std::collections::BTreeSet::new();
+    if let Some(f) = &q.filter {
+        for (i, c) in conjuncts(f).iter().enumerate() {
+            if !consumed.contains(&i) {
+                collect_fields(c, &mut need);
+            }
+        }
+    }
+    for k in &q.sort {
+        need.insert(k.field.clone());
+    }
+    if let Some(p) = &q.projection {
+        match p {
+            Projection::Include(fs) => need.extend(fs.iter().cloned()),
+            // Exclusion projections need the full document.
+            Projection::Exclude(_) => return None,
+        }
+    }
+    need.iter()
+        .all(|f| f == "_id" || f == "id" || fields.contains(f))
+        .then_some(need)
+}
+
+fn collect_fields(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+    match e {
+        Expr::Cmp { field, .. }
+        | Expr::Exists { field, .. }
+        | Expr::Type { field, .. }
+        | Expr::Array { field, .. }
+        | Expr::Phrase { field, .. }
+        | Expr::Fuzzy { field, .. }
+        | Expr::VectorFilter { field, .. }
+        | Expr::VectorSearch { field, .. } => {
+            out.insert(field.clone());
+        }
+        Expr::Not { inner } => collect_fields(inner, out),
+        Expr::Logical { children, .. } => children.iter().for_each(|c| collect_fields(c, out)),
+        // Index-level clauses (text match) can only evaluate against the
+        // real document/index — a sentinel field name that no secondary
+        // index contains keeps the plan uncovered.
+        Expr::Text { .. } => {
+            out.insert("\u{1}index-level".into());
+        }
+    }
+}
+
+/// Upgrades a single-range index candidate to an ordered scan when the
+/// query's sort is the index's leading order past the pinned prefix.
+fn ordered_scan(q: &FindQuery, idx: &IndexView, cand: &Candidate) -> Option<AccessPath> {
+    if cand.ranges.len() != 1 {
+        return None;
+    }
+    let (lo, hi, inc) = &cand.ranges[0];
+    let fixed = fixed_prefix(lo, hi.as_deref());
+    if !sort_matches(&q.sort, &idx.fields, fixed) {
+        return None;
+    }
+    Some(AccessPath::IndexOrderedScan {
+        index: idx.name.clone(),
+        lo: lo.clone(),
+        hi: hi.clone(),
+        hi_inclusive: *inc,
+        covered: uncovered_fields(q, &cand.consumed, &idx.fields).is_some(),
+    })
+}
+
+/// Sort-driven index walks independent of the filter — for each index
+/// whose leading fields match the query's sort (all asc), an unbounded
+/// ordered scan that early-stops at `skip+limit`. Residual keeps the
+/// whole filter, so the honest estimate is capped at the collection
+/// size minus nothing when a residual exists; when there is no filter
+/// at all the scan consumes at most `skip+limit` entries.
+fn ordered_candidates(q: &FindQuery, stats: &PlanStats) -> Vec<(IndexView, AccessPath, u64)> {
+    if q.sort.is_empty() {
+        return Vec::new();
+    }
+    let n = stats.doc_count.max(1);
+    let est = if q.filter.is_some() {
+        n // residual could reject everything — worst case walks the index
+    } else {
+        (q.skip + q.limit.unwrap_or(n)).min(n)
+    };
+    stats
+        .indexes
+        .iter()
+        .filter(|idx| sort_matches(&q.sort, &idx.fields, 0))
+        .map(|idx| {
+            (
+                idx.clone(),
+                AccessPath::IndexOrderedScan {
+                    index: idx.name.clone(),
+                    lo: Vec::new(),
+                    hi: None,
+                    hi_inclusive: false,
+                    covered: uncovered_fields(q, &[], &idx.fields).is_some(),
+                },
+                est,
+            )
+        })
+        .collect()
 }
 
 /// Conjunct indices consumed by an `_id`/`id` equality clause.

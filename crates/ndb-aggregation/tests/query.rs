@@ -648,3 +648,201 @@ fn bounded_topk_matches_full_sorted_result() {
     );
     assert!(none.is_empty());
 }
+
+/// Phase-12 W2: sort keys matching an index's leading order produce an
+/// `IndexOrderedScan` — streamed, early-stopped, no in-memory sort.
+#[test]
+fn ordered_index_scan_serves_sort_and_limit() {
+    let db = create_db();
+    {
+        let mut txn = db.engine.txns().begin_write().unwrap();
+        db.engine.create_database(&mut txn, "app").unwrap();
+        db.engine
+            .create_collection(&mut txn, "app", "users", Schema::new())
+            .unwrap();
+        let mut coll = db.engine.collection(&txn, "app", "users").unwrap().unwrap();
+        coll.create_index(&mut txn, "by_age", &["age".into()], false, false)
+            .unwrap();
+        // Insert out of order — ordering must come from the index walk.
+        for n in [50i64, 10, 90, 30, 70, 20, 80, 60, 40, 5] {
+            coll.insert(
+                &mut txn,
+                doc(&[("name", s(&format!("u{n:02}"))), ("age", i(n))]),
+            )
+            .unwrap();
+        }
+        db.engine.save_meta(&mut txn, &coll).unwrap();
+        txn.commit().unwrap();
+    }
+
+    // EXPLAIN picks the ordered scan for sort{age:1}.
+    let mut txn = db.engine.txns().begin().unwrap();
+    let plan = db
+        .qe
+        .explain(
+            &db.engine,
+            &mut txn,
+            r#"{"collection":"users","database":"app","sort":{"age":1},"limit":3}"#,
+        )
+        .unwrap();
+    match &plan.access {
+        AccessPath::IndexOrderedScan { index, covered, .. } => {
+            assert_eq!(index, "by_age");
+            assert!(*covered); // sort(age) ⊆ index fields, no other needs
+        }
+        other => panic!("expected IndexOrderedScan, got {other:?}"),
+    }
+    drop(txn);
+
+    // Results arrive in index order, limited — no sort pass needed.
+    let docs = find(
+        &db,
+        r#"{"collection":"users","database":"app","sort":{"age":1},"limit":3}"#,
+    );
+    let ages: Vec<i64> = docs
+        .iter()
+        .filter_map(|d| match d.get("age") {
+            Some(Value::Int(a)) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ages, vec![5, 10, 20]);
+
+    // skip+limit pages the same stream.
+    let docs = find(
+        &db,
+        r#"{"collection":"users","database":"app","sort":{"age":1},"skip":3,"limit":2}"#,
+    );
+    let ages: Vec<i64> = docs
+        .iter()
+        .filter_map(|d| match d.get("age") {
+            Some(Value::Int(a)) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ages, vec![30, 40]);
+}
+
+/// Covering: with projection ⊆ index fields the pk fetch is skipped —
+/// the doc is synthesised from decoded key parts (+ type tags).
+#[test]
+fn covered_projection_synthesises_from_key_parts() {
+    let db = create_db();
+    {
+        let mut txn = db.engine.txns().begin_write().unwrap();
+        db.engine.create_database(&mut txn, "app").unwrap();
+        db.engine
+            .create_collection(&mut txn, "app", "users", Schema::new())
+            .unwrap();
+        let mut coll = db.engine.collection(&txn, "app", "users").unwrap().unwrap();
+        coll.create_index(&mut txn, "by_city", &["city".into()], false, false)
+            .unwrap();
+        for (name, city, age) in [
+            ("amy", "london", 30i64),
+            ("bob", "paris", 41),
+            ("cat", "london", 25),
+        ] {
+            coll.insert(
+                &mut txn,
+                doc(&[("name", s(name)), ("city", s(city)), ("age", i(age))]),
+            )
+            .unwrap();
+        }
+        db.engine.save_meta(&mut txn, &coll).unwrap();
+        txn.commit().unwrap();
+    }
+
+    let mut txn = db.engine.txns().begin().unwrap();
+    let plan = db
+        .qe
+        .explain(
+            &db.engine,
+            &mut txn,
+            r#"{"collection":"users","database":"app","sort":{"city":1},
+            "limit":2,"projection":{"city":1}}"#,
+        )
+        .unwrap();
+    let AccessPath::IndexOrderedScan { index, covered, .. } = &plan.access else {
+        panic!("expected IndexOrderedScan, got {:?}", plan.access);
+    };
+    assert_eq!(index, "by_city");
+    assert!(*covered);
+    drop(txn);
+
+    let docs = find(
+        &db,
+        r#"{"collection":"users","database":"app","sort":{"city":1},
+        "limit":2,"projection":{"city":1}}"#,
+    );
+    assert_eq!(docs.len(), 2);
+    // london < paris; synthesised docs carry only projected fields + id.
+    assert_eq!(docs[0].get("city"), Some(&s("london")));
+    assert_eq!(docs[1].get("city"), Some(&s("london")));
+    assert!(docs[0].get("name").is_none()); // projected out
+    assert!(docs[0].get("age").is_none());
+}
+
+/// Residual + early stop: filter on the sorted field's index, extra
+/// residual conjunct — walk stops once `limit` rows pass.
+#[test]
+fn ordered_scan_residual_early_stops() {
+    let db = create_db();
+    {
+        let mut txn = db.engine.txns().begin_write().unwrap();
+        db.engine.create_database(&mut txn, "app").unwrap();
+        db.engine
+            .create_collection(&mut txn, "app", "users", Schema::new())
+            .unwrap();
+        let mut coll = db.engine.collection(&txn, "app", "users").unwrap().unwrap();
+        coll.create_index(&mut txn, "by_age", &["age".into()], false, false)
+            .unwrap();
+        for n in 0..30i64 {
+            coll.insert(
+                &mut txn,
+                doc(&[
+                    ("name", s(&format!("u{n:02}"))),
+                    ("age", i(n)),
+                    ("city", s(if n % 3 == 0 { "x" } else { "y" })),
+                ]),
+            )
+            .unwrap();
+        }
+        db.engine.save_meta(&mut txn, &coll).unwrap();
+        txn.commit().unwrap();
+    }
+
+    // city="x" residual over the ordered by_age walk — first 3 passing.
+    let docs = find(
+        &db,
+        r#"{"collection":"users","database":"app",
+        "filter":{"city":"x"},"sort":{"age":1},"limit":3}"#,
+    );
+    let ages: Vec<i64> = docs
+        .iter()
+        .filter_map(|d| match d.get("age") {
+            Some(Value::Int(a)) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ages, vec![0, 3, 6]);
+}
+
+/// Desc sorts still work — they stay on the in-memory path (the cursor
+/// is forward-only) and must produce correct desc order.
+#[test]
+fn desc_sort_uses_memory_path_correctly() {
+    let db = create_db();
+    seed(&db);
+    let docs = find(
+        &db,
+        r#"{"collection":"users","database":"app","sort":{"age":-1},"limit":2}"#,
+    );
+    let ages: Vec<i64> = docs
+        .iter()
+        .filter_map(|d| match d.get("age") {
+            Some(Value::Int(a)) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ages, vec![55, 41]);
+}

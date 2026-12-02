@@ -90,6 +90,88 @@ fn encode_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&[0x00, 0x00]);
 }
 
+/// Inverse of [`encode_composite`] — recovers the parts of an encoded key
+/// (or a strict prefix of one, e.g. the field half of a doc-id-suffixed
+/// index entry). Returns `None` on malformed input: callers treat `None`
+/// as "cannot decode" rather than corrupting a result.
+///
+/// `Int`/`DateTime` share the `Int` tag and `Bytes`/`Uuid` share `Bytes` —
+/// the decoded `KeyPart` is the encoded form, not necessarily the original
+/// `Value` type.
+pub fn decode_composite(key: &[u8]) -> Option<Vec<KeyPart>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < key.len() {
+        let tag = key[i];
+        i += 1;
+        match tag {
+            TAG_UINT => {
+                let v = u64::from_be_bytes(key.get(i..i + 8)?.try_into().ok()?);
+                out.push(KeyPart::UInt(v));
+                i += 8;
+            }
+            TAG_INT => {
+                let v = u64::from_be_bytes(key.get(i..i + 8)?.try_into().ok()?);
+                out.push(KeyPart::Int((v ^ (1u64 << 63)) as i64));
+                i += 8;
+            }
+            TAG_STR => {
+                let bytes = decode_escaped(key, &mut i)?;
+                out.push(KeyPart::Str(String::from_utf8(bytes).ok()?));
+            }
+            TAG_BYTES => {
+                let bytes = decode_escaped(key, &mut i)?;
+                out.push(KeyPart::Bytes(bytes));
+            }
+            TAG_BOOL => {
+                let v = *key.get(i)?;
+                if v > 1 {
+                    return None;
+                }
+                out.push(KeyPart::Bool(v == 1));
+                i += 1;
+            }
+            TAG_FLOAT => {
+                let mapped = u64::from_be_bytes(key.get(i..i + 8)?.try_into().ok()?);
+                let bits = if mapped & (1 << 63) != 0 {
+                    mapped ^ (1 << 63)
+                } else {
+                    !mapped
+                };
+                out.push(KeyPart::Float(f64::from_bits(bits)));
+                i += 8;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Reads one escaped byte string starting at `*i` — advances past the
+/// `0x00 0x00` terminator. `0x00 0xFF` decodes back to a literal 0x00.
+fn decode_escaped(key: &[u8], i: &mut usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        match *key.get(*i)? {
+            0x00 => match *key.get(*i + 1)? {
+                0x00 => {
+                    *i += 2;
+                    return Some(out);
+                }
+                0xFF => {
+                    out.push(0);
+                    *i += 2;
+                }
+                _ => return None,
+            },
+            b => {
+                out.push(b);
+                *i += 1;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +241,62 @@ mod tests {
         let c = encode_composite(&[KeyPart::Bytes(vec![1, 0, 2, 0])]);
         assert!(a < b);
         assert!(a < c); // prefix sorts first
+    }
+
+    #[test]
+    fn decode_round_trips_every_part_type() {
+        let cases: Vec<Vec<KeyPart>> = vec![
+            vec![KeyPart::UInt(0)],
+            vec![KeyPart::UInt(u64::MAX)],
+            vec![KeyPart::Int(i64::MIN)],
+            vec![KeyPart::Int(-5)],
+            vec![KeyPart::Int(i64::MAX)],
+            vec![KeyPart::Str(String::new())],
+            vec![KeyPart::Str("hello".into())],
+            vec![KeyPart::Str("a\0b\0c".into())], // embedded NULs survive
+            vec![KeyPart::Str(" 🦀".into())],
+            vec![KeyPart::Bytes(vec![])],
+            vec![KeyPart::Bytes(vec![0, 0, 0xFF, 0, 1])],
+            vec![KeyPart::Bool(false)],
+            vec![KeyPart::Bool(true)],
+            vec![KeyPart::Float(-0.0)],
+            vec![KeyPart::Float(3.25)],
+            vec![KeyPart::Float(f64::MIN)],
+            vec![KeyPart::Float(f64::MAX)],
+            vec![KeyPart::Float(f64::NEG_INFINITY)],
+            vec![
+                KeyPart::UInt(7),
+                KeyPart::Str("x".into()),
+                KeyPart::Int(-1),
+                KeyPart::Bool(true),
+                KeyPart::Float(1.5),
+                KeyPart::Bytes(vec![9, 0]),
+            ],
+        ];
+        for parts in cases {
+            let enc = encode_composite(&parts);
+            assert_eq!(decode_composite(&enc).as_ref(), Some(&parts), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn decode_handles_strict_prefixes_and_rejects_garbage() {
+        // A doc-id-suffixed index key: decoding the whole key yields the
+        // field parts plus the trailing UInt(doc-id) — callers slice by
+        // expected arity.
+        let field = encode_composite(&[KeyPart::Str("tok".into())]);
+        let full = encode_composite(&[KeyPart::Str("tok".into()), KeyPart::UInt(42)]);
+        assert!(full.starts_with(&field));
+        assert_eq!(
+            decode_composite(&full).unwrap(),
+            vec![KeyPart::Str("tok".into()), KeyPart::UInt(42)]
+        );
+
+        // Truncated / malformed inputs → None, never panic.
+        assert_eq!(decode_composite(&full[..full.len() - 3]), None);
+        assert_eq!(decode_composite(&[0xAA, 1, 2]), None);
+        assert_eq!(decode_composite(&[TAG_STR, 0x00, 0x42]), None); // bad escape
+        assert_eq!(decode_composite(&[TAG_UINT, 1]), None);
+        assert_eq!(decode_composite(&[]), Some(vec![]));
     }
 }
