@@ -14,4 +14,6 @@ ndb-tokenizer = { path = "../ndb-tokenizer" }
 
 [dev-dependencies]
 ndb-config = { path = "../ndb-config" }
+ndb-wal = { path = "../ndb-wal" }
 tempfile = { workspace = true }
+proptest = { workspace = true }

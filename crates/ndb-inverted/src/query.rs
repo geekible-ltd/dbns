@@ -1,16 +1,28 @@
 //! Query AST + execution for full-text search (spec §9.1–9.6).
+//!
+//! Evaluation is cursor-based (`TermCursor`):
+//! - **OR match → Block-Max WAND** (§9.4): per-term cursors sorted by
+//!   current doc; the pivot is the first cursor whose cumulative
+//!   block-max upper bound reaches the running top-k threshold θ.
+//!   Lagging cursors `seek_ge` to the pivot — skipping whole chunks
+//!   unfetched — and docs are only scored when the lead doc is the pivot.
+//! - **AND match / phrase → merge-intersection** via `seek_ge`; positions
+//!   are decoded only for docs surviving the doc-id intersection.
+//! - Top-k is a bounded min-heap ordered (score desc, doc asc).
 
-use super::{InvertedIndex, Posting};
+use super::{InvertedIndex, TermCursor};
 use ndb_btree::BTree;
 use ndb_buffer::BufferPool;
 use ndb_page::manager::PageIo;
 use ndb_transaction::Transaction;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::sync::Arc;
 
 /// What a scorer needs per posting.
-pub struct ScoreInput<'a> {
-    pub posting: &'a Posting,
+pub struct ScoreInput {
+    /// Term frequency in this doc for this field.
+    pub tf: u32,
     /// Document length for the scored field.
     pub doc_len: u32,
     /// Collection stats: (doc_count, avg field len).
@@ -69,7 +81,124 @@ pub struct Hit {
     pub score: f64,
 }
 
-/// Execute `q` against `tree`, scoring each surviving doc.
+/// Bounded top-k heap: keeps the `k` best hits under
+/// (score desc, doc asc) with the current worst on top.
+struct TopK {
+    k: usize,
+    heap: BinaryHeap<RankedHit>,
+}
+
+/// Heap element ordered so the *worst* of the kept hits is greatest
+/// (sits at the top of the max-heap).
+#[derive(Debug, Clone, Copy)]
+struct RankedHit {
+    score: f64,
+    doc: u64,
+}
+
+impl PartialEq for RankedHit {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for RankedHit {}
+impl PartialOrd for RankedHit {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for RankedHit {
+    fn cmp(&self, o: &Self) -> Ordering {
+        // Worse = Greater: lower score, or equal score with larger doc id.
+        o.score
+            .total_cmp(&self.score)
+            .then_with(|| self.doc.cmp(&o.doc))
+    }
+}
+
+impl TopK {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            heap: BinaryHeap::with_capacity(k + 1),
+        }
+    }
+
+    /// Minimum score a candidate must reach to matter — 0 until full.
+    fn threshold(&self) -> f64 {
+        if self.heap.len() < self.k {
+            0.0
+        } else {
+            self.heap.peek().map(|h| h.score).unwrap_or(0.0)
+        }
+    }
+
+    fn push(&mut self, doc: u64, score: f64) {
+        let cand = RankedHit { score, doc };
+        if self.heap.len() < self.k {
+            self.heap.push(cand);
+        } else if let Some(&worst) = self.heap.peek()
+            && (cand.score > worst.score || (cand.score == worst.score && doc < worst.doc))
+        {
+            self.heap.pop();
+            self.heap.push(cand);
+        }
+    }
+
+    /// `(score desc, doc asc)` — same order the old sort-then-truncate
+    /// produced (scores were accumulated over a `BTreeMap`, i.e. docs
+    /// visited ascending and `sort_by` kept that order on ties).
+    fn into_sorted(self) -> Vec<Hit> {
+        let mut v: Vec<Hit> = self
+            .heap
+            .into_iter()
+            .map(|h| Hit {
+                doc_id: h.doc,
+                score: h.score,
+            })
+            .collect();
+        v.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        v
+    }
+}
+
+/// Per-query doc-length resolution: v2 postings carry `doc_len`, v1
+/// postings report 0 and fall back to the `S{doc}` stats store — cached
+/// so repeated terms don't re-probe the B+Tree.
+struct DocLens<'t, 'p, P: PageIo> {
+    txn: &'t Transaction<'p, P>,
+    tree: &'t Arc<BTree<P>>,
+    field_id: u16,
+    cache: HashMap<u64, u32>,
+}
+
+impl<'t, 'p, P: PageIo> DocLens<'t, 'p, P> {
+    fn get(&mut self, doc_id: u64, inline: u32) -> ndb_common::Result<u32> {
+        if inline != 0 {
+            return Ok(inline);
+        }
+        if let Some(&dl) = self.cache.get(&doc_id) {
+            return Ok(dl);
+        }
+        let dl = InvertedIndex::doc_stats(self.txn, self.tree, doc_id)?
+            .and_then(|s| s.field_len.get(&self.field_id).copied())
+            .unwrap_or(0);
+        self.cache.insert(doc_id, dl);
+        Ok(dl)
+    }
+}
+
+/// Block descriptor min_dl → the doc-length bound for `max_score`
+/// (`u32::MAX` = unknown, e.g. v1 chunks → tightest valid bound is 1).
+fn dl_bound(min_dl: u32) -> u32 {
+    if min_dl == u32::MAX { 1 } else { min_dl.max(1) }
+}
+
+/// Execute `q` against `tree`, returning the top-k scored hits.
 pub fn search<P, S>(
     txn: &Transaction<'_, P>,
     pool: &Arc<BufferPool<P>>,
@@ -83,6 +212,9 @@ where
     P: PageIo,
     S: Scorer,
 {
+    if top_k == 0 {
+        return Ok(vec![]);
+    }
     let deleted = InvertedIndex::deleted_set(txn, tree)?;
     let stats = InvertedIndex::collection_stats(txn, tree, &[field_id_for_stats])?;
     let n = stats.doc_count;
@@ -92,62 +224,32 @@ where
         .copied()
         .unwrap_or(0) as f64
         / n.max(1) as f64;
-
-    // Accumulate per-doc score over the query's term postings.
-    let mut scores: BTreeMap<u64, f64> = BTreeMap::new();
-
-    let mut score_field_term = |fid: u16, term: &str| -> ndb_common::Result<()> {
-        let postings = InvertedIndex::postings(txn, pool, tree, fid, term)?;
-        let live: Vec<Posting> = postings
-            .into_iter()
-            .filter(|p| !deleted.contains(&p.doc_id))
-            .collect();
-        let df = live.len() as u64;
-        for p in &live {
-            let dl = InvertedIndex::doc_stats(txn, tree, p.doc_id)?
-                .and_then(|s| s.field_len.get(&fid).copied())
-                .unwrap_or(0);
-            let s = scorer.score(&ScoreInput {
-                posting: p,
-                doc_len: dl,
-                doc_count: n,
-                avg_field_len: avg,
-                df,
-            });
-            *scores.entry(p.doc_id).or_default() += s;
-        }
-        Ok(())
+    let mut dlens = DocLens {
+        txn,
+        tree,
+        field_id: field_id_for_stats,
+        cache: HashMap::new(),
     };
 
+    let mut heap = TopK::new(top_k);
+
     match q {
-        TextQuery::Term { field_id, term } => score_field_term(*field_id, term)?,
+        TextQuery::Term { field_id, term } => {
+            let mut curs = open_terms(txn, pool, tree, *field_id, std::slice::from_ref(term))?;
+            block_max_wand(&mut curs, scorer, n, avg, &deleted, &mut dlens, &mut heap)?;
+        }
         TextQuery::Match {
             field_id,
             terms,
             must_all,
         } => {
-            for t in terms {
-                score_field_term(*field_id, t)?;
-            }
+            let mut curs = open_terms(txn, pool, tree, *field_id, terms)?;
             if *must_all {
-                // AND semantics: keep docs that matched every term.
-                let mut per_term: Vec<BTreeSet<u64>> = Vec::new();
-                for t in terms {
-                    let ps = InvertedIndex::postings(txn, pool, tree, *field_id, t)?;
-                    per_term.push(
-                        ps.into_iter()
-                            .map(|p| p.doc_id)
-                            .filter(|d| !deleted.contains(d))
-                            .collect(),
-                    );
-                }
-                if let Some((first, rest)) = per_term.split_first() {
-                    let mut keep = first.clone();
-                    for s in rest {
-                        keep = keep.intersection(s).copied().collect();
-                    }
-                    scores.retain(|d, _| keep.contains(d));
-                }
+                intersect_and_score(
+                    &mut curs, scorer, n, avg, &deleted, &mut dlens, &mut heap,
+                )?;
+            } else {
+                block_max_wand(&mut curs, scorer, n, avg, &deleted, &mut dlens, &mut heap)?;
             }
         }
         TextQuery::Phrase {
@@ -158,44 +260,10 @@ where
             if terms.is_empty() {
                 return Ok(vec![]);
             }
-            // Load all lists; phrase match on positional intersection.
-            let mut lists: Vec<BTreeMap<u64, Vec<u32>>> = Vec::new();
-            for t in terms {
-                let ps = InvertedIndex::postings(txn, pool, tree, *field_id, t)?;
-                let mut m = BTreeMap::new();
-                for p in ps.into_iter().filter(|p| !deleted.contains(&p.doc_id)) {
-                    m.insert(p.doc_id, p.positions);
-                }
-                lists.push(m);
-            }
-            // Docs containing every term.
-            let mut cand: BTreeSet<u64> = lists[0].keys().copied().collect();
-            for m in &lists[1..] {
-                cand = cand
-                    .intersection(&m.keys().copied().collect())
-                    .copied()
-                    .collect();
-            }
-            for doc in cand {
-                if phrase_match(&lists, doc, *slop) {
-                    let p = Posting {
-                        doc_id: doc,
-                        tf: 1,
-                        positions: vec![],
-                    };
-                    let dl = InvertedIndex::doc_stats(txn, tree, doc)?
-                        .and_then(|s| s.field_len.get(field_id).copied())
-                        .unwrap_or(0);
-                    let s = scorer.score(&ScoreInput {
-                        posting: &p,
-                        doc_len: dl,
-                        doc_count: n,
-                        avg_field_len: avg,
-                        df: cand_count(&lists) as u64,
-                    });
-                    scores.insert(doc, s);
-                }
-            }
+            let mut curs = open_terms(txn, pool, tree, *field_id, terms)?;
+            phrase_intersect(
+                &mut curs, scorer, n, avg, *slop, &deleted, &mut dlens, &mut heap,
+            )?;
         }
         TextQuery::Fuzzy { .. } => {
             return Err(ndb_common::error::Error::InvalidInput(
@@ -204,36 +272,248 @@ where
         }
     }
 
-    let mut hits: Vec<Hit> = scores
-        .into_iter()
-        .map(|(doc_id, score)| Hit { doc_id, score })
-        .collect();
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    hits.truncate(top_k);
-    Ok(hits)
+    Ok(heap.into_sorted())
 }
 
-fn cand_count(lists: &[BTreeMap<u64, Vec<u32>>]) -> usize {
-    lists.iter().map(|m| m.len()).sum()
+/// Open a [`TermCursor`] per term; terms without a chain drop out.
+fn open_terms<'p, P: PageIo>(
+    txn: &Transaction<'_, P>,
+    pool: &'p Arc<BufferPool<P>>,
+    tree: &Arc<BTree<P>>,
+    field_id: u16,
+    terms: &[String],
+) -> ndb_common::Result<Vec<TermCursor<'p, P>>> {
+    let mut out = Vec::with_capacity(terms.len());
+    for t in terms {
+        if let Some(c) = InvertedIndex::posting_cursor(txn, pool, tree, field_id, t)? {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// Block-Max WAND over the OR'd term cursors (§9.4): only docs whose
+/// cumulative block-max bound reaches θ get scored; `seek_ge` advances
+/// lagging cursors to the pivot doc, skipping whole chunks unfetched.
+fn block_max_wand<P, S>(
+    curs: &mut [TermCursor<'_, P>],
+    scorer: &S,
+    n: u64,
+    avg: f64,
+    deleted: &BTreeSet<u64>,
+    dlens: &mut DocLens<'_, '_, P>,
+    heap: &mut TopK,
+) -> ndb_common::Result<()>
+where
+    P: PageIo,
+    S: Scorer,
+{
+    loop {
+        // Order live cursors by current doc id.
+        let mut order: Vec<usize> = (0..curs.len()).filter(|&i| curs[i].doc().is_some()).collect();
+        if order.is_empty() {
+            return Ok(());
+        }
+        order.sort_by_key(|&i| curs[i].doc().unwrap());
+
+        // Pivot: first cursor where cumulative upper bounds reach θ.
+        let theta = heap.threshold();
+        let mut cum = 0.0;
+        let mut pivot_j = None;
+        for (j, &i) in order.iter().enumerate() {
+            let (max_tf, min_dl) = curs[i].block_bound();
+            cum += scorer.max_score(max_tf, curs[i].total_postings, n, avg, dl_bound(min_dl));
+            if cum >= theta {
+                pivot_j = Some(j);
+                break;
+            }
+        }
+        let Some(pj) = pivot_j else {
+            return Ok(()); // nothing left can enter the top-k
+        };
+        let pivot_doc = curs[order[pj]].doc().unwrap();
+
+        if curs[order[0]].doc().unwrap() == pivot_doc {
+            // Score the doc over the terms that contain it, then advance.
+            let k = order
+                .iter()
+                .take_while(|&&i| curs[i].doc() == Some(pivot_doc))
+                .count();
+            if !deleted.contains(&pivot_doc) {
+                let mut s = 0.0;
+                for &i in &order[..k] {
+                    let dl = dlens.get(pivot_doc, curs[i].doc_len())?;
+                    s += scorer.score(&ScoreInput {
+                        tf: curs[i].tf(),
+                        doc_len: dl,
+                        doc_count: n,
+                        avg_field_len: avg,
+                        df: curs[i].total_postings,
+                    });
+                }
+                heap.push(pivot_doc, s);
+            }
+            for &i in &order[..k] {
+                curs[i].advance()?;
+            }
+        } else {
+            // Lead doc can't make it — pull the lagging cursors forward.
+            let k = order
+                .iter()
+                .take_while(|&&i| curs[i].doc().unwrap() < pivot_doc)
+                .count();
+            for &i in &order[..k] {
+                curs[i].seek_ge(pivot_doc)?;
+            }
+        }
+    }
+}
+
+/// AND semantics: merge-intersect the cursors via `seek_ge`, score only
+/// docs that contain every term.
+fn intersect_and_score<P, S>(
+    curs: &mut [TermCursor<'_, P>],
+    scorer: &S,
+    n: u64,
+    avg: f64,
+    deleted: &BTreeSet<u64>,
+    dlens: &mut DocLens<'_, '_, P>,
+    heap: &mut TopK,
+) -> ndb_common::Result<()>
+where
+    P: PageIo,
+    S: Scorer,
+{
+    if curs.is_empty() {
+        return Ok(());
+    }
+    loop {
+        let mut all = true;
+        let mut target = 0u64;
+        for c in curs.iter() {
+            match c.doc() {
+                Some(d) => target = target.max(d),
+                None => return Ok(()),
+            }
+        }
+        for c in curs.iter() {
+            if c.doc() != Some(target) {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            if !deleted.contains(&target) {
+                let mut s = 0.0;
+                for c in curs.iter() {
+                    let dl = dlens.get(target, c.doc_len())?;
+                    s += scorer.score(&ScoreInput {
+                        tf: c.tf(),
+                        doc_len: dl,
+                        doc_count: n,
+                        avg_field_len: avg,
+                        df: c.total_postings,
+                    });
+                }
+                heap.push(target, s);
+            }
+            for c in curs.iter_mut() {
+                c.advance()?;
+            }
+        } else {
+            let mut any_eof = false;
+            for c in curs.iter_mut() {
+                if c.doc().is_some_and(|d| d < target) {
+                    c.seek_ge(target)?;
+                    any_eof |= c.doc().is_none();
+                }
+            }
+            if any_eof {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Phrase: doc-id intersect via `seek_ge`, then positional `phrase_match`
+/// with positions decoded only for surviving docs.
+#[allow(clippy::too_many_arguments)]
+fn phrase_intersect<P, S>(
+    curs: &mut [TermCursor<'_, P>],
+    scorer: &S,
+    n: u64,
+    avg: f64,
+    slop: u32,
+    deleted: &BTreeSet<u64>,
+    dlens: &mut DocLens<'_, '_, P>,
+    heap: &mut TopK,
+) -> ndb_common::Result<()>
+where
+    P: PageIo,
+    S: Scorer,
+{
+    if curs.is_empty() {
+        return Ok(());
+    }
+    let df_total: u64 = curs.iter().map(|c| c.total_postings).sum();
+    loop {
+        let mut all = true;
+        let mut target = 0u64;
+        for c in curs.iter() {
+            match c.doc() {
+                Some(d) => target = target.max(d),
+                None => return Ok(()),
+            }
+        }
+        for c in curs.iter() {
+            if c.doc() != Some(target) {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            let mut lists: Vec<Vec<u32>> = Vec::with_capacity(curs.len());
+            for c in curs.iter() {
+                lists.push(c.positions()?);
+            }
+            if !deleted.contains(&target) && phrase_match(&lists, slop) {
+                // Phrase contribution scored with tf = 1 — ranking is by
+                // match presence, matching the previous behaviour.
+                let dl = dlens.get(target, curs[0].doc_len())?;
+                let s = scorer.score(&ScoreInput {
+                    tf: 1,
+                    doc_len: dl,
+                    doc_count: n,
+                    avg_field_len: avg,
+                    df: df_total,
+                });
+                heap.push(target, s);
+            }
+            for c in curs.iter_mut() {
+                c.advance()?;
+            }
+        } else {
+            let mut any_eof = false;
+            for c in curs.iter_mut() {
+                if c.doc().is_some_and(|d| d < target) {
+                    c.seek_ge(target)?;
+                    any_eof |= c.doc().is_none();
+                }
+            }
+            if any_eof {
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// Ordered positional match with `slop` — positions p_i must satisfy
 /// p_{i+1} - p_i ∈ [1, 1+slop] cumulatively (classic Lucene slop).
-fn phrase_match(lists: &[BTreeMap<u64, Vec<u32>>], doc: u64, slop: u32) -> bool {
-    let first = match lists[0].get(&doc) {
-        Some(p) => p.clone(),
-        None => return false,
-    };
+fn phrase_match(lists: &[Vec<u32>], slop: u32) -> bool {
+    let first = &lists[0];
     // Walk candidates: for each start pos in term0, try to extend.
     let mut starts: Vec<i64> = first.iter().map(|&p| p as i64).collect();
-    for m in &lists[1..] {
-        let Some(next) = m.get(&doc) else {
-            return false;
-        };
+    for next in &lists[1..] {
         let mut new_starts = Vec::new();
         for &s in &starts {
             for &np in next {

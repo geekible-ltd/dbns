@@ -248,16 +248,20 @@ impl<P: PageIo> Collection<P> {
             self.ensure_watermark(doc.id.get() + 1);
             doc.id
         };
-        self.insert_inner(txn, &doc, 1)?;
+        self.insert_inner(txn, &doc, 1, true)?;
         Ok(id)
     }
 
     /// Shared insert path: validate, encode, store record, index.
+    /// `index_text` = false defers text-index maintenance to the caller's
+    /// batch pass (`insert_many` rewrites each term's tail once per batch
+    /// instead of once per document).
     fn insert_inner(
         &mut self,
         txn: &mut Transaction<'_, P>,
         doc: &Document,
         doc_version: u32,
+        index_text: bool,
     ) -> ndb_common::Result<()> {
         self.meta.schema.validate(doc)?;
         let dict_len = self.meta.dict.len();
@@ -275,7 +279,9 @@ impl<P: PageIo> Collection<P> {
         }
         let entry = self.docstore.write(&bytes)?;
         self.write_index_entries(txn, doc)?;
-        self.index_text_fields(txn, doc)?;
+        if index_text {
+            self.index_text_fields(txn, doc)?;
+        }
         self.index_vector_fields(txn, doc)?;
         txn.insert_in(&self.pk, &Self::pk_key(doc.id), &entry)?;
         self.auto_save(txn)
@@ -318,7 +324,7 @@ impl<P: PageIo> Collection<P> {
         self.remove_text_entries(txn, &old)?;
         let mut doc = doc;
         doc.id = id;
-        self.insert_inner(txn, &doc, old_version + 1)
+        self.insert_inner(txn, &doc, old_version + 1, true)
     }
 
     /// Deletes `id`: pk tombstone + index entry removal. Returns whether
@@ -347,9 +353,27 @@ impl<P: PageIo> Collection<P> {
         docs: Vec<Document>,
     ) -> ndb_common::Result<Vec<DocumentId>> {
         let mut ids = Vec::with_capacity(docs.len());
+        let mut staged: Vec<(u64, Document)> = Vec::with_capacity(docs.len());
         for doc in docs {
-            ids.push(self.insert(txn, doc)?);
+            let mut doc = doc;
+            if doc.id.get() == 0 {
+                doc.id = self.assign_id();
+            } else {
+                if txn.get_in(&self.pk, &Self::pk_key(doc.id))?.is_some() {
+                    return Err(Error::InvalidInput(format!(
+                        "duplicate document id {}",
+                        doc.id.get()
+                    )));
+                }
+                self.ids.next.fetch_max(doc.id.get() + 1, Ordering::Relaxed);
+                self.ensure_watermark(doc.id.get() + 1);
+            }
+            let id = doc.id;
+            self.insert_inner(txn, &doc, 1, false)?;
+            staged.push((id.get(), doc));
+            ids.push(id);
         }
+        self.index_text_batch(txn, &staged)?;
         Ok(ids)
     }
 
@@ -492,6 +516,10 @@ impl<P: PageIo> Collection<P> {
         let rows = txn.scan_in_from(&self.pk, &start, max_docs)?;
         let n = rows.len();
         let mut last_id = after_doc_id;
+        // Text backfill batches per scanned chunk: one tail-chunk rewrite
+        // per term, not per document.
+        let mut text_batch: Vec<(u64, Vec<FieldText>)> = Vec::new();
+        let mut text_pos: Option<usize> = None;
         for (pk_key, entry) in &rows {
             let bytes = self.docstore.read(entry)?;
             let doc = codec::decode(&bytes, &self.meta.dict)?;
@@ -528,7 +556,11 @@ impl<P: PageIo> Collection<P> {
             {
                 let tree = Arc::clone(&self.text_trees[pos]);
                 if InvertedIndex::doc_stats(txn, &tree, doc.id.get())?.is_none() {
-                    self.index_one_text(txn, &tree, pos, &doc)?;
+                    let field_texts = self.analyze_for_index(pos, &doc)?;
+                    if !field_texts.is_empty() {
+                        text_batch.push((doc.id.get(), field_texts));
+                    }
+                    text_pos = Some(pos);
                 }
             } else if let Some(pos) =
                 self.meta.vector_indexes.iter().position(|d| d.name == name)
@@ -542,6 +574,11 @@ impl<P: PageIo> Collection<P> {
                     hnsw.update(txn, doc.id.get(), v)?;
                 }
             }
+        }
+        if !text_batch.is_empty() {
+            let pos = text_pos.unwrap();
+            let tree = Arc::clone(&self.text_trees[pos]);
+            InvertedIndex::index_documents(txn, self.docstore.pool(), &tree, &text_batch)?;
         }
         let done = n < max_docs;
         if done {
@@ -1207,8 +1244,17 @@ impl<P: PageIo> Collection<P> {
         top_k: usize,
     ) -> ndb_common::Result<Vec<TextHit>> {
         let mut ranked: Vec<(u64, f64)> = scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        ranked.truncate(top_k);
+        // Bounded selection: partition at top-k, then sort the survivors
+        // by (score desc, doc asc) — same deterministic order the old
+        // full-sort path produced.
+        let ord = |a: &(u64, f64), b: &(u64, f64)| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        };
+        if ranked.len() > top_k {
+            ranked.select_nth_unstable_by(top_k, ord);
+            ranked.truncate(top_k);
+        }
+        ranked.sort_by(ord);
         let mut out = Vec::with_capacity(ranked.len());
         for (id, score) in ranked {
             if let Some(doc) = self.get(txn, DocumentId::new(id))? {
@@ -1281,6 +1327,29 @@ impl<P: PageIo> Collection<P> {
         for pos in 0..self.meta.text_indexes.len() {
             let tree = Arc::clone(&self.text_trees[pos]);
             self.index_one_text(txn, &tree, pos, doc)?;
+        }
+        Ok(())
+    }
+
+    /// Batched text indexing (`insert_many`, backfill): for each text
+    /// index, analyses every staged doc once and hands the whole batch to
+    /// `InvertedIndex::index_documents` — one tail-chunk rewrite per term,
+    /// not per document.
+    fn index_text_batch(
+        &mut self,
+        txn: &mut Transaction<'_, P>,
+        docs: &[(u64, Document)],
+    ) -> ndb_common::Result<()> {
+        for pos in 0..self.meta.text_indexes.len() {
+            let tree = Arc::clone(&self.text_trees[pos]);
+            let mut batch: Vec<(u64, Vec<FieldText>)> = Vec::with_capacity(docs.len());
+            for (id, doc) in docs {
+                let field_texts = self.analyze_for_index(pos, doc)?;
+                if !field_texts.is_empty() {
+                    batch.push((*id, field_texts));
+                }
+            }
+            InvertedIndex::index_documents(txn, self.docstore.pool(), &tree, &batch)?;
         }
         Ok(())
     }

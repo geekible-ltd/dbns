@@ -104,18 +104,27 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not started
       per-field configs (`ndb-analyzer`); analyzer-version bumps pin a
       rebuild per §9.2
 - [x] Posting codec: page-bounded chunks, delta+varint docids/tf/positions,
-      block-max tf + last-doc metadata (`ndb-postings`)
+      block-max tf + last-doc metadata (`ndb-postings`); codec v2 adds
+      per-posting `doc_len` + `min_dl` block bound, header-only decode, and
+      flat SoA `decode_scoring` (positions hydrated on demand)
 - [x] Inverted index: per-index B+Tree, copy-on-write tail chunks, term
       dictionary, doc/collection stats, physical posting removal, compaction
-      (`ndb-inverted`)
+      (`ndb-inverted`); chain header v2 carries a block-level index
+      (per-block `{span,last_doc,max_tf,min_dl}` + df) so `TermCursor`
+      `seek_ge` skips chunks unfetched; tombstone/term-dictionary reads are
+      bounded prefix scans
 - [x] BM25 (k1=1.2/b=0.75 configurable, per-field weights) (`ndb-bm25`)
 - [x] Phrase search with slop; fuzzy via bounded-Levenshtein dictionary
       expansion with caps (`ndb-fuzzy`)
 - [x] Collection integration: `create_text_index`/`search_text`/
       `search_phrase`/`search_fuzzy`/`compact_text_index`/`rebuild_text_index`,
-      synchronous in-txn indexing maintenance
-- [~] WAND/Block-Max WAND top-K pruning — block-max metadata stored, pruning
-      unimplemented; symmetric-delete fuzzy preindex deferred; async §7.3
+      synchronous in-txn indexing maintenance; `insert_many` + backfill use
+      batched per-term indexing (`index_documents`)
+- [x] WAND/Block-Max WAND top-K pruning — OR-match runs BMW over
+      `TermCursor`s with block-max bounds + a bounded top-k heap; AND/phrase
+      merge-intersect via `seek_ge` (match top-10 −47%, rare-term −75%)
+- [~] Explicit SIMD/bit-packed posting decode — SoA layout is the
+      SIMD-ready form; symmetric-delete fuzzy preindex deferred; async §7.3
       indexing pipeline deferred to distribution
 
 ### Phase 6 — query engine (spec §12–13)

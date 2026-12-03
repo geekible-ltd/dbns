@@ -27,6 +27,30 @@ and segment management + index compaction.
   (§9.4 skip/block-max metadata) + delta-encoded doc ids with varint tf and
   delta-encoded positions (`ndb-postings`). Chunks are the "segment" unit —
   appends only ever touch the tail chunk.
+- **Codec v2** (post-Phase-5 optimisation): chunk headers gain `min_dl`
+  (min field length in the block) and each entry gains a varint `doc_len`
+  — scoring reads the doc length straight off the posting instead of a
+  `S{doc}` B+Tree probe per doc. v1 chunks (`0xB1`) still decode, with
+  `doc_len = 0` signalling a stats-store fallback.
+- **Block-level index in the chain header** (v2, `0xFF`-marked): alongside
+  all chunk page ids it stores block descriptors —
+  `{span, last_doc, max_tf, min_dl}` per run of ≤32 chunks — plus the
+  term's total posting count (df without decoding). `TermCursor::seek_ge`
+  skips whole chunks via `last_doc` **without fetching their pages**;
+  oversized chains shed descriptors rather than overflow the leaf cell
+  (readers then fall back to per-chunk headers — never worse than v1).
+- **Block-Max WAND** (`ndb-inverted::query`): OR-match evaluation keeps a
+  bounded top-k min-heap with threshold θ; per term, the current block's
+  `max_tf`/`min_dl` upper-bounds any remaining contribution. Only docs
+  whose cumulative bound reaches θ are scored; lagging cursors `seek_ge`
+  to the pivot. AND-match and phrase use the same cursors as a
+  merge-intersection (positions decoded only for surviving docs).
+- **Batched index maintenance**: `insert_many` and chunked backfill group
+  postings per `(field, term)` so each term's tail chunk is rewritten once
+  per batch, not once per document.
+- **Bounded metadata scans**: `deleted_set`, `terms` and `compact`'s term
+  walk use prefix cursors (`cursor_in_from`) instead of materialising the
+  whole tree per query.
 - **Copy-on-write tail chunks**: appending re-writes the tail chunk into a
   *fresh* page and repoints the versioned header. A rolled-back txn restores
   the old header → old untouched pages → no corrupt state; orphaned pages
@@ -51,5 +75,10 @@ and segment management + index compaction.
   bespoke mmap format to maintain.
 - Per-term read-modify-write is O(active chunk) not O(list) thanks to tail-
   chunk COW; compaction handles the bloat case.
-- WAND/Block-Max WAND top-K pruning is *not* yet wired into query execution
-  — `max_tf`/`last_doc` metadata is stored per chunk, ready for it.
+- WAND/Block-Max WAND top-K pruning now runs in query execution —
+  `max_tf`/`min_dl`/`last_doc` block metadata feeds the pivot bound;
+  bench: `search_text` match top-10 −47%, rare-term top-10 −75% vs the
+  score-everything path (5000-doc corpus).
+- Explicit SIMD kernels and bit-packed doc deltas remain open: the flat
+  structure-of-arrays decode (`ScoringChunk`) is the SIMD-ready layout,
+  and the chunk magic versions the format for any future v3.

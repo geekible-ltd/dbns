@@ -57,7 +57,7 @@ impl Bm25 {
     /// Weighted score for a posting on `field_id`.
     pub fn score(&self, field_id: u16, input: &ScoreInput) -> f64 {
         Self::idf(input.df, input.doc_count)
-            * self.tf_norm(input.posting.tf as f64, input.doc_len, input.avg_field_len)
+            * self.tf_norm(input.tf as f64, input.doc_len, input.avg_field_len)
             * self.weight(field_id)
     }
 }
@@ -69,7 +69,7 @@ impl Bm25 {
 impl Scorer for Bm25 {
     fn score(&self, input: &ScoreInput) -> f64 {
         Self::idf(input.df, input.doc_count)
-            * self.tf_norm(input.posting.tf as f64, input.doc_len, input.avg_field_len)
+            * self.tf_norm(input.tf as f64, input.doc_len, input.avg_field_len)
     }
 
     /// Block-max bound: best case is max_tf in a minimal-length doc.
@@ -113,17 +113,10 @@ impl Scorer for WeightedScorer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndb_inverted::Posting;
 
-    fn input(tf: u32, dl: u32, n: u64, avg: f64, df: u64) -> ScoreInput<'static> {
-        // Leak a posting for the 'static lifetime — test-only.
-        let p: &'static Posting = Box::leak(Box::new(Posting {
-            doc_id: 1,
-            tf,
-            positions: vec![],
-        }));
+    fn input(tf: u32, dl: u32, n: u64, avg: f64, df: u64) -> ScoreInput {
         ScoreInput {
-            posting: p,
+            tf,
             doc_len: dl,
             doc_count: n,
             avg_field_len: avg,
